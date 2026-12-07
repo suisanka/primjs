@@ -1,0 +1,258 @@
+name: Volta PrimJS Android Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      abi_list:
+        description: 'Comma-separated Android ABI list (e.g. arm64-v8a or arm64-v8a,armeabi-v7a)'
+        required: false
+        default: 'arm64-v8a'
+        type: string
+      release_tag:
+        description: 'GitHub Release tag (defaults to volta-4.5-<shortsha>)'
+        required: false
+        default: ''
+        type: string
+      publish_release:
+        description: 'Publish built AARs and local Maven repo zip to a GitHub Release'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  android-primjs-aar:
+    name: Build PrimJS Android Release AARs (${{ inputs.abi_list }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout suisanka/primjs
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Resolve release tag and Maven version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          short_sha="$(git rev-parse --short HEAD)"
+          raw_tag="${{ inputs.release_tag }}"
+          if [ -z "$raw_tag" ]; then
+            release_tag="volta-4.5-${short_sha}"
+          else
+            release_tag="$raw_tag"
+          fi
+          clean_tag="${release_tag%-SNAPSHOT}"
+          maven_version="4.5.0-${clean_tag}"
+          echo "short_sha=${short_sha}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${release_tag}" >> "$GITHUB_OUTPUT"
+          echo "maven_version=${maven_version}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release_tag=${release_tag}, maven_version=${maven_version}, abi_list=${{ inputs.abi_list }}"
+
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+          for dir in /var/lib/docker /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/share/swift; do
+            if [ -d "$dir" ]; then
+              sudo rm -rf "$dir"
+            fi
+          done
+          sudo apt-get clean >/dev/null 2>&1 || true
+          df -h
+
+      - name: Setup JDK 11
+        uses: actions/setup-java@v4
+        with:
+          java-version: '11'
+          distribution: 'zulu'
+
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-${{ runner.arch }}-primjs-gradle-jdk11-v1-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-primjs-gradle-jdk11-v1-
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android platform, NDK, and CMake
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platforms;android-30" "build-tools;30.0.3" "ndk;21.4.7075529" "cmake;3.18.1"
+
+      - name: Setup Python 3.9
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.9'
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.14.0'
+
+      - name: Cache npm packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-${{ runner.arch }}-primjs-npm-v1-${{ hashFiles('packages/weak-node-api/package*.json') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-primjs-npm-v1-
+
+      - name: Cache Habitat dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.habitat_cache/habitat
+            ~/.habitat_cache/git
+            ~/.habitat_cache/objects
+          key: ${{ runner.os }}-${{ runner.arch }}-primjs-habitat-v1-${{ hashFiles('.habitat', 'DEPS', 'tools/hab') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-primjs-habitat-v1-
+
+      - name: Prepare weak-node-api headers
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/packages/weak-node-api"
+          npm install
+          npm run prepare:headers
+
+      - name: Sync Habitat dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash tools/hab sync . -f
+
+      - name: Build and publish PrimJS Release AARs
+        shell: bash
+        run: |
+          set -euo pipefail
+          pushd Android
+          chmod +x ./gradlew
+          ./gradlew \
+            :app:assembleRelease \
+            :PrimjsWasm:assembleRelease \
+            -PabiList="${{ inputs.abi_list }}" \
+            --no-daemon
+          ./gradlew \
+            :app:publishReleasePublicationToMavenRepository \
+            :PrimjsWasm:publishReleasePublicationToMavenRepository \
+            -Pversion="${{ steps.meta.outputs.maven_version }}" \
+            -PabiList="${{ inputs.abi_list }}" \
+            --no-daemon
+          popd
+
+      - name: Verify and package AARs + local Maven repo
+        shell: bash
+        run: |
+          set -euo pipefail
+          MAVEN_VERSION="${{ steps.meta.outputs.maven_version }}"
+          RELEASE_TAG="${{ steps.meta.outputs.release_tag }}"
+          DIST_DIR="$GITHUB_WORKSPACE/dist"
+          MERGED_MAVEN="$GITHUB_WORKSPACE/merged-maven"
+          mkdir -p "$DIST_DIR" "$MERGED_MAVEN"
+
+          # Merge :app and :PrimjsWasm local Maven repositories into one directory
+          cp -r "$GITHUB_WORKSPACE/Android/app/build/release/${MAVEN_VERSION}/." "$MERGED_MAVEN/"
+          cp -r "$GITHUB_WORKSPACE/Android/PrimjsWasm/build/release/${MAVEN_VERSION}/." "$MERGED_MAVEN/"
+
+          PRIMJS_AAR="$MERGED_MAVEN/org/lynxsdk/lynx/primjs/${MAVEN_VERSION}/primjs-${MAVEN_VERSION}.aar"
+          WASM_AAR="$MERGED_MAVEN/org/lynxsdk/lynx/primjsWasm/${MAVEN_VERSION}/primjsWasm-${MAVEN_VERSION}.aar"
+
+          if [ ! -f "$PRIMJS_AAR" ]; then
+            echo "ERROR: Missing expected PrimJS AAR: $PRIMJS_AAR"
+            exit 1
+          fi
+          if [ ! -f "$WASM_AAR" ]; then
+            echo "ERROR: Missing expected PrimjsWasm AAR: $WASM_AAR"
+            exit 1
+          fi
+
+          cp "$PRIMJS_AAR" "$DIST_DIR/primjs-${MAVEN_VERSION}.aar"
+          cp "$WASM_AAR" "$DIST_DIR/primjsWasm-${MAVEN_VERSION}.aar"
+
+          # Verify expected binaries for every requested ABI
+          IFS=',' read -r -a ABIS <<< "${{ inputs.abi_list }}"
+          for abi in "${ABIS[@]}"; do
+            abi="$(echo "$abi" | xargs)"
+            [ -z "$abi" ] && continue
+            unzip -l "$DIST_DIR/primjs-${MAVEN_VERSION}.aar" | grep -q "jni/${abi}/libquick.so"
+            unzip -l "$DIST_DIR/primjs-${MAVEN_VERSION}.aar" | grep -q "jni/${abi}/libnapi.so"
+            unzip -l "$DIST_DIR/primjsWasm-${MAVEN_VERSION}.aar" | grep -q "jni/${abi}/libwasm.so"
+          done
+          unzip -l "$DIST_DIR/primjs-${MAVEN_VERSION}.aar" | grep -q "classes.jar"
+
+          (cd "$MERGED_MAVEN" && zip -qr "$DIST_DIR/primjs-maven-repo-${RELEASE_TAG}.zip" .)
+
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+          dist = pathlib.Path(os.environ["GITHUB_WORKSPACE"]) / "dist"
+          files = {}
+          for p in sorted(dist.iterdir()):
+              if p.is_file():
+                  h = hashlib.sha256(p.read_bytes()).hexdigest()
+                  files[p.name] = {"bytes": p.stat().st_size, "sha256": h}
+          manifest = {
+              "repo": os.environ["GITHUB_REPOSITORY"],
+              "sha": os.environ["GITHUB_SHA"],
+              "ref": os.environ["GITHUB_REF"],
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "abi_list": "${{ inputs.abi_list }}",
+              "release_tag": "${{ steps.meta.outputs.release_tag }}",
+              "maven_version": "${{ steps.meta.outputs.maven_version }}",
+              "files": files,
+          }
+          (dist / "build-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+          print(json.dumps(manifest, indent=2))
+          PY
+
+          ls -lh "$DIST_DIR"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: volta-primjs-android-${{ steps.meta.outputs.release_tag }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          RELEASE_TAG="${{ steps.meta.outputs.release_tag }}"
+          MAVEN_VERSION="${{ steps.meta.outputs.maven_version }}"
+          NOTES=$(cat <<EOF
+          Volta custom PrimJS Android Release AARs.
+
+          - Commit: \`${GITHUB_SHA}\`
+          - Branch/Ref: \`${GITHUB_REF}\`
+          - ABIs: \`${{ inputs.abi_list }}\`
+          - Maven Version: \`${MAVEN_VERSION}\`
+          - Modules: \`primjs\`, \`primjsWasm\`
+          - Workflow Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          EOF
+          )
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$GITHUB_WORKSPACE"/dist/* --clobber
+            gh release edit "$RELEASE_TAG" --notes "$NOTES"
+          else
+            gh release create "$RELEASE_TAG" "$GITHUB_WORKSPACE"/dist/* \
+              --target "$GITHUB_SHA" \
+              --title "PrimJS Volta ${RELEASE_TAG}" \
+              --notes "$NOTES"
+          fi
