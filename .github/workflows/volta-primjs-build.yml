@@ -42,6 +42,11 @@ on:
         required: false
         default: false
         type: boolean
+      run_unittests:
+        description: 'Run host Linux quickjs_unittest (RC + GC) in parallel'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -528,3 +533,49 @@ jobs:
               --title "PrimJS Volta ${RELEASE_TAG}" \
               --notes "$NOTES"
           fi
+
+  host-quickjs-unittests:
+    name: Host Linux quickjs_unittest (RC + GC)
+    if: ${{ inputs.run_unittests }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout suisanka/primjs
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Cache Habitat dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.habitat_cache/habitat
+            ~/.habitat_cache/git
+            ~/.habitat_cache/objects
+          key: ${{ runner.os }}-${{ runner.arch }}-primjs-habitat-v1-${{ hashFiles('.habitat', 'DEPS', 'tools/hab') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-primjs-habitat-v1-
+
+      - name: Sync Habitat dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash tools/hab sync . -f
+
+      - name: Build and run quickjs_unittest (RC + GC)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/tools/buildtools/ninja/linux64:$PWD/tools/buildtools/gn/linux64:$PATH"
+          gn gen out/HostRC --args='enable_unittests=true use_lepusng=true enable_compatible_mm=false use_rtti=true is_debug=false target_os="linux"'
+          ninja -C out/HostRC quickjs_unittest
+          ./out/HostRC/quickjs_unittest --gtest_brief=1
+          gn gen out/HostGC --args='enable_unittests=true use_lepusng=true enable_compatible_mm=true use_rtti=true is_debug=false target_os="linux"'
+          ninja -C out/HostGC quickjs_unittest
+          ./out/HostGC/quickjs_unittest --gtest_brief=1
