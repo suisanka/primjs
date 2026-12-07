@@ -571,8 +571,9 @@ jobs:
       - name: Build and run quickjs_unittest (RC + GC)
         shell: bash
         run: |
-          set -euo pipefail
-          export PATH="$PWD/tools/buildtools/ninja/linux64:$PWD/tools/buildtools/gn/linux64:$PATH"
+          set -eo pipefail
+          source tools/envsetup.sh
+          set -u
           gn gen out/HostRC --args='enable_unittests=true use_lepusng=true enable_compatible_mm=false use_rtti=true is_debug=false target_os="linux"'
           ninja -C out/HostRC quickjs_unittest
           ./out/HostRC/quickjs_unittest --gtest_brief=1

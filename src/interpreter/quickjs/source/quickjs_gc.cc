@@ -18526,11 +18526,11 @@ static LEPUSValue js_string_at(LEPUSContext *ctx, LEPUSValueConst this_val,
   if (JS_ToInt32Sat(ctx, &index, argv[0])) return LEPUS_EXCEPTION;
   // Index conversion can call JavaScript and collect. Keep the temporary
   // string rooted and read its storage only after conversion has completed.
-  JSString *p = LEPUS_VALUE_GET_STRING(val);
-  if (index < 0) index += p->len;
-  if (index < 0 || index >= p->len) return LEPUS_UNDEFINED;
-  return js_new_string_char(
-      ctx, p->is_wide_char ? p->u.str16[index] : p->u.str8[index]);
+  int len = static_cast<int>(JS_GetStringLengthFast_GC(val));
+  if (index < 0) index += len;
+  if (index < 0 || index >= len) return LEPUS_UNDEFINED;
+  return js_new_string_char_Impl(
+      ctx, JS_GetStringCharFast_GC(val, static_cast<uint32_t>(index)));
 }
 
 static LEPUSValue js_string_charAt(LEPUSContext *ctx, LEPUSValueConst this_val,
