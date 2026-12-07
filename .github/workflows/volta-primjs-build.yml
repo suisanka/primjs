@@ -574,9 +574,9 @@ jobs:
           set -eo pipefail
           source tools/envsetup.sh
           set -u
-          gn gen out/HostRC --args='enable_unittests=true use_lepusng=true enable_compatible_mm=false use_rtti=true is_debug=false target_os="linux"'
+          gn gen out/HostRC --args='enable_unittests=true use_lepusng=true enable_compatible_mm=false enable_quickjs_debugger=true use_rtti=true is_debug=false target_os="linux"'
           ninja -C out/HostRC quickjs_unittest
           ./out/HostRC/quickjs_unittest --gtest_brief=1
-          gn gen out/HostGC --args='enable_unittests=true use_lepusng=true enable_compatible_mm=true use_rtti=true is_debug=false target_os="linux"'
+          gn gen out/HostGC --args='enable_unittests=true use_lepusng=true enable_compatible_mm=true enable_quickjs_debugger=true use_rtti=true is_debug=false target_os="linux"'
           ninja -C out/HostGC quickjs_unittest
           ./out/HostGC/quickjs_unittest --gtest_brief=1
