@@ -46,7 +46,7 @@ android {
                 targets "wasm"
             }
             ndk {
-                abiFilters(*ext.ABI_FILTERS)
+                abiFilters(*project.ext.ABI_FILTERS)
             }
         }
 
