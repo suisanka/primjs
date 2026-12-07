@@ -39,8 +39,14 @@ option(ENABLE_BUILD_AAR "Enable build aar" OFF)
 option(ENABLE_VIRTUAL_STACK "Enable use virtual sp" OFF)
 option(ENABLE_GEN_EMBEDDED "Enable gen snapshot assemble file " OFF)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Android" AND CMAKE_BUILD_TYPE STREQUAL "Release")
+  set(PRIMJS_OPT_FLAGS "-O3 -flto=thin")
+else()
+  set(PRIMJS_OPT_FLAGS "-Os")
+endif()
+
 set(CMAKE_COMMON_FLAGS
-    "${CMAKE_COMMON_FLAGS} -Os -fPIC -ffunction-sections -fdata-sections \
+    "${CMAKE_COMMON_FLAGS} ${PRIMJS_OPT_FLAGS} -fPIC -ffunction-sections -fdata-sections \
     -fno-short-enums -fno-strict-aliasing -Wall -Wextra -Wno-unused-parameter \
     -Wno-unused-function -faddrsig -Wno-c99-designator -Wno-unknown-warning-option \
     -Wno-sign-compare -Wno-unused-but-set-variable")
@@ -53,26 +59,35 @@ else()
       "${CMAKE_COMMON_FLAGS} -fomit-frame-pointer -fno-sanitize=safe-stack")
 endif()
 
-set(CMAKE_C_FLAGS ${CMAKE_COMMON_FLAGS} ${CMAKE_C_FLAGS})
+set(CMAKE_C_FLAGS "${CMAKE_COMMON_FLAGS} ${CMAKE_C_FLAGS}")
 set(CMAKE_CXX_FLAGS "${CMAKE_COMMON_FLAGS} ${CMAKE_CXX_FLAGS} -std=c++17")
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Android" AND CMAKE_BUILD_TYPE STREQUAL "Release")
+  # Ensure -O3 wins over Android NDK toolchain's default -O2 in CMAKE_*_FLAGS_RELEASE.
+  set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O3")
+  set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3")
+  set(PRIMJS_LINK_OPT_FLAGS "-O3 -flto=thin")
+else()
+  set(PRIMJS_LINK_OPT_FLAGS "-O2 -flto")
+endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Android")
   if(${ANDROID_ABI} MATCHES "arm64-v8a" OR ${ANDROID_ABI} MATCHES "x86_64")
     set(CMAKE_SHARED_LINKER_FLAGS
         "${CMAKE_SHARED_LINKER_FLAGS} -Wl,-Bsymbolic -Wl,--warn-shared-textrel \
-        -Wl,--exclude-libs,ALL,--gc-sections -Wl,--build-id=sha1 -O2 -flto \
+        -Wl,--exclude-libs,ALL,--gc-sections -Wl,--build-id=sha1 ${PRIMJS_LINK_OPT_FLAGS} \
         -Wl,--icf=all -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 \
         -Wl,-Map=output.map")
   else()
     set(CMAKE_SHARED_LINKER_FLAGS
         "${CMAKE_SHARED_LINKER_FLAGS} -Wl,-Bsymbolic -Wl,--warn-shared-textrel \
-        -Wl,--exclude-libs,ALL,--gc-sections -Wl,--build-id=sha1 -O2 -flto \
+        -Wl,--exclude-libs,ALL,--gc-sections -Wl,--build-id=sha1 ${PRIMJS_LINK_OPT_FLAGS} \
         -Wl,--icf=all -Wl,-Map=output.map")
   endif()
 else()
   set(CMAKE_SHARED_LINKER_FLAGS
       "${CMAKE_SHARED_LINKER_FLAGS} -Wl,-Bsymbolic -Wl,--warn-shared-textrel \
-      -Wl,--exclude-libs,ALL,--gc-sections -Wl,--build-id=sha1 -O2 -flto \
+      -Wl,--exclude-libs,ALL,--gc-sections -Wl,--build-id=sha1 ${PRIMJS_LINK_OPT_FLAGS} \
       -Wl,--icf=all -Wl,-Map=output.map")
 endif()
 

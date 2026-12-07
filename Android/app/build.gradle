@@ -21,9 +21,12 @@ android {
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         externalNativeBuild {
             cmake {
+                def resolvedEnableQuickjsDebugger = (rootProject.findProperty("enableQuickjsDebugger")
+                        ?: project.findProperty("enable_quickjs_debugger")
+                        ?: "false").toString().trim()
                 cppFlags '-std=c++17'
                 arguments(
-                        '-DANDROID_PLATFORM=android-14',
+                        '-DANDROID_PLATFORM=android-26',
                         '-DANDROID_TOOLCHAIN=clang',
                         '-DANDROID_LD=lld',
                         '-DCMAKE_BUILD_TYPE=Release',
@@ -32,7 +35,7 @@ android {
                         '-DENABLE_LEPUSNG='+enable_lepusng,
                         '-DENABLE_CODECACHE='+enable_codecache,
                         '-DCACHE_PROFILE='+cache_profile,
-                        '-DENABLE_QUICKJS_DEBUGGER='+enable_quickjs_debugger,
+                        '-DENABLE_QUICKJS_DEBUGGER='+resolvedEnableQuickjsDebugger,
                         '-DENABLE_MEM='+enable_mem,
                         '-DFORCE_GC='+force_gc,
                         '-DENABLE_PRIMJS_SNAPSHOT='+enable_primjs_snapshot,

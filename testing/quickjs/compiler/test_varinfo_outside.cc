@@ -357,6 +357,7 @@ TEST_F(VarInfoOutsideTest, BytecodeSmallerWithStrip) {
   if (!ctx_->rt->gc_enable) LEPUS_FreeValue(ctx_, compiled2);
 }
 
+#ifdef ENABLE_QUICKJS_DEBUGGER
 // Test: SetFunctionVarDefs and GetFunctionVarDef* round-trip.
 TEST_F(VarInfoOutsideTest, VarDefGetterSetterRoundTrip) {
   EnableVarInfoStrip();
@@ -497,6 +498,7 @@ TEST_F(VarInfoOutsideTest, GetVarDefOutOfBoundsReturnsSafe) {
 
   if (!ctx_->rt->gc_enable) LEPUS_FreeValue(ctx_, compiled);
 }
+#endif  // ENABLE_QUICKJS_DEBUGGER
 
 // Test: serialized bytecode with stripped varinfo can still be executed.
 TEST_F(VarInfoOutsideTest, StrippedBytecodeStillExecutable) {
@@ -532,6 +534,7 @@ TEST_F(VarInfoOutsideTest, StrippedBytecodeStillExecutable) {
   if (!ctx_->rt->gc_enable) LEPUS_FreeValue(ctx_, compiled);
 }
 
+#ifdef ENABLE_QUICKJS_DEBUGGER
 // Test: SetFunctionVarDefs sets the vardefs_ext flag.
 TEST_F(VarInfoOutsideTest, SetVarDefsSetsExtFlag) {
   EnableVarInfoStrip();
@@ -715,8 +718,6 @@ TEST_F(VarInfoOutsideTest, InlineVarDefsSurvivesGC) {
   if (!ctx_->rt->gc_enable) lepus_free(ctx_, bc);
   if (!ctx_->rt->gc_enable) LEPUS_FreeValue(ctx_, compiled);
 }
-
-#ifdef ENABLE_QUICKJS_DEBUGGER
 
 #include "inspector/debugger_inner.h"
 
@@ -969,6 +970,7 @@ TEST_F(VarInfoOutsideTest, SetOptLepusNGPackageSizeAPI) {
   LEPUS_SetOptLepusNGPackageSize(nullptr, 1);
 }
 
+#ifdef ENABLE_QUICKJS_DEBUGGER
 // Test: SetFunctionVarDefs boundary conditions — null var_names, zero count,
 // and mismatched count should all be no-ops.
 TEST_F(VarInfoOutsideTest, SetVarDefsBoundaryConditions) {
@@ -1067,6 +1069,7 @@ TEST_F(VarInfoOutsideTest, SetVarDefsNullOptionalArraysUsesDefaults) {
   if (!ctx_->rt->gc_enable) lepus_free(ctx_, bc);
   if (!ctx_->rt->gc_enable) LEPUS_FreeValue(ctx_, compiled);
 }
+#endif  // ENABLE_QUICKJS_DEBUGGER
 
 // Test: vardefs should NOT be stripped when debuginfo_outside is 0
 // (even if is_lepusng=true and version >= 4.1).
