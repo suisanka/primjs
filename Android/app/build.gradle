@@ -24,6 +24,8 @@ android {
                 def resolvedEnableQuickjsDebugger = (rootProject.findProperty("enableQuickjsDebugger")
                         ?: project.findProperty("enable_quickjs_debugger")
                         ?: "false").toString().trim()
+                def resolvedPgoMode = (rootProject.findProperty("pgoMode") ?: "none").toString().trim()
+                def resolvedPgoProfile = (rootProject.findProperty("pgoProfile") ?: "").toString().trim()
                 cppFlags '-std=c++17'
                 arguments(
                         '-DANDROID_PLATFORM=android-26',
@@ -36,6 +38,8 @@ android {
                         '-DENABLE_CODECACHE='+enable_codecache,
                         '-DCACHE_PROFILE='+cache_profile,
                         '-DENABLE_QUICKJS_DEBUGGER='+resolvedEnableQuickjsDebugger,
+                        '-DVOLTA_PGO_MODE='+resolvedPgoMode,
+                        '-DVOLTA_PGO_PROFILE='+resolvedPgoProfile,
                         '-DENABLE_MEM='+enable_mem,
                         '-DFORCE_GC='+force_gc,
                         '-DENABLE_PRIMJS_SNAPSHOT='+enable_primjs_snapshot,
@@ -63,6 +67,14 @@ android {
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+    sourceSets {
+        main {
+            def resolvedPgoMode = (rootProject.findProperty("pgoMode") ?: "none").toString().trim()
+            if (resolvedPgoMode == "generate") {
+                java.srcDirs += ['src/pgo/java']
+            }
         }
     }
     compileOptions {

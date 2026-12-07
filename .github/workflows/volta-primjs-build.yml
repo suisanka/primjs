@@ -18,13 +18,32 @@ on:
         required: false
         default: true
         type: boolean
+      pgo_mode:
+        description: 'Clang PGO mode: none, generate, or use'
+        required: false
+        default: 'none'
+        type: choice
+        options:
+          - none
+          - generate
+          - use
+      pgo_profile_tag:
+        description: 'GitHub Release tag on suisanka/primjs containing primjs.profdata (or *.profraw) for pgo_mode=use'
+        required: false
+        default: ''
+        type: string
+      enable_quickjs_debugger:
+        description: 'Enable QuickJS debugger/inspector (false for production Release, true for DevTools)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
 
 jobs:
   android-primjs-aar:
-    name: Build PrimJS Android Release AARs (${{ inputs.abi_list }})
+    name: Build PrimJS Android Release AARs (${{ inputs.abi_list }}, pgo=${{ inputs.pgo_mode }})
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
@@ -51,7 +70,7 @@ jobs:
           echo "short_sha=${short_sha}" >> "$GITHUB_OUTPUT"
           echo "release_tag=${release_tag}" >> "$GITHUB_OUTPUT"
           echo "maven_version=${maven_version}" >> "$GITHUB_OUTPUT"
-          echo "Resolved release_tag=${release_tag}, maven_version=${maven_version}, abi_list=${{ inputs.abi_list }}"
+          echo "Resolved release_tag=${release_tag}, maven_version=${maven_version}, abi_list=${{ inputs.abi_list }}, pgo_mode=${{ inputs.pgo_mode }}, enable_quickjs_debugger=${{ inputs.enable_quickjs_debugger }}"
 
       - name: Free runner disk space
         shell: bash
@@ -94,6 +113,55 @@ jobs:
           echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
           "$SDKMANAGER" "platform-tools" "platforms;android-30" "build-tools;30.0.3" "cmake;3.18.1" "ndk;21.4.7075529"
+          echo "=== NDK LLVM tools ==="
+          ls -la "$SDK_ROOT/ndk/21.4.7075529/toolchains/llvm/prebuilt/linux-x86_64/bin/" | grep -E "clang|llvm-profdata|llvm-nm|llvm-readelf|llvm-size" || true
+          find "$SDK_ROOT/ndk/21.4.7075529" -name "*profile*aarch64*" || true
+
+      - name: Download & prepare PGO profile
+        id: pgo
+        if: ${{ inputs.pgo_mode == 'use' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          PROFILE_TAG="${{ inputs.pgo_profile_tag }}"
+          if [ -z "$PROFILE_TAG" ]; then
+            echo "ERROR: pgo_profile_tag is required when pgo_mode=use"
+            exit 1
+          fi
+          PGO_DIR="$GITHUB_WORKSPACE/pgo-profile"
+          mkdir -p "$PGO_DIR"
+          gh release download "$PROFILE_TAG" --repo "${{ github.repository }}" --dir "$PGO_DIR"
+          ls -lh "$PGO_DIR"
+
+          NDK_PROFDATA="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-profdata"
+          PROFDATA_BIN=""
+          if [ -x "$NDK_PROFDATA" ]; then
+            PROFDATA_BIN="$NDK_PROFDATA"
+          elif command -v llvm-profdata >/dev/null 2>&1; then
+            PROFDATA_BIN="$(command -v llvm-profdata)"
+          fi
+          echo "Using llvm-profdata: ${PROFDATA_BIN:-none}"
+
+          shopt -s nullglob
+          PROFRAWS=("$PGO_DIR"/*.profraw)
+          if [ "${#PROFRAWS[@]}" -gt 0 ] && [ -n "$PROFDATA_BIN" ]; then
+            RESOLVED_PROFILE="$PGO_DIR/ci-merged.profdata"
+            echo "Merging ${#PROFRAWS[@]} .profraw file(s) with exact NDK llvm-profdata..."
+            "$PROFDATA_BIN" merge -output="$RESOLVED_PROFILE" "${PROFRAWS[@]}"
+          elif [ -f "$PGO_DIR/primjs.profdata" ]; then
+            RESOLVED_PROFILE="$PGO_DIR/primjs.profdata"
+          else
+            echo "ERROR: No primjs.profdata or mergeable *.profraw found in release $PROFILE_TAG"
+            exit 1
+          fi
+
+          if [ -n "$PROFDATA_BIN" ]; then
+            echo "=== llvm-profdata show --topn=25 ==="
+            "$PROFDATA_BIN" show --topn=25 "$RESOLVED_PROFILE"
+          fi
+          echo "profile_path=${RESOLVED_PROFILE}" >> "$GITHUB_OUTPUT"
 
       - name: Setup Python 3.13
         uses: actions/setup-python@v5
@@ -142,27 +210,39 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          GRADLE_ARGS=(
+            -PabiList="${{ inputs.abi_list }}"
+            -PenableQuickjsDebugger="${{ inputs.enable_quickjs_debugger }}"
+            -PpgoMode="${{ inputs.pgo_mode }}"
+          )
+          if [ "${{ inputs.pgo_mode }}" = "use" ]; then
+            GRADLE_ARGS+=(-PpgoProfile="${{ steps.pgo.outputs.profile_path }}")
+          fi
           pushd Android
           chmod +x ./gradlew
           ./gradlew \
             :app:assembleRelease \
             :PrimjsWasm:assembleRelease \
-            -PabiList="${{ inputs.abi_list }}" \
+            "${GRADLE_ARGS[@]}" \
             --no-daemon
           ./gradlew \
             :app:publishReleasePublicationToMavenRepository \
             :PrimjsWasm:publishReleasePublicationToMavenRepository \
             -Pversion="${{ steps.meta.outputs.maven_version }}" \
-            -PabiList="${{ inputs.abi_list }}" \
+            "${GRADLE_ARGS[@]}" \
             --no-daemon
           popd
 
       - name: Verify and package AARs + local Maven repo
         shell: bash
+        env:
+          PGO_MODE: ${{ inputs.pgo_mode }}
+          ENABLE_QUICKJS_DEBUGGER: ${{ inputs.enable_quickjs_debugger }}
+          ABI_LIST: ${{ inputs.abi_list }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          MAVEN_VERSION: ${{ steps.meta.outputs.maven_version }}
         run: |
           set -euo pipefail
-          MAVEN_VERSION="${{ steps.meta.outputs.maven_version }}"
-          RELEASE_TAG="${{ steps.meta.outputs.release_tag }}"
           DIST_DIR="$GITHUB_WORKSPACE/dist"
           MERGED_MAVEN="$GITHUB_WORKSPACE/merged-maven"
           mkdir -p "$DIST_DIR" "$MERGED_MAVEN"
@@ -187,7 +267,7 @@ jobs:
           cp "$WASM_AAR" "$DIST_DIR/primjsWasm-${MAVEN_VERSION}.aar"
 
           # Verify expected binaries for every requested ABI
-          IFS=',' read -r -a ABIS <<< "${{ inputs.abi_list }}"
+          IFS=',' read -r -a ABIS <<< "$ABI_LIST"
           for abi in "${ABIS[@]}"; do
             abi="$(echo "$abi" | xargs)"
             [ -z "$abi" ] && continue
@@ -200,8 +280,173 @@ jobs:
           (cd "$MERGED_MAVEN" && zip -qr "$DIST_DIR/primjs-maven-repo-${RELEASE_TAG}.zip" .)
 
           python3 - <<'PY'
-          import hashlib, json, os, pathlib
-          dist = pathlib.Path(os.environ["GITHUB_WORKSPACE"]) / "dist"
+          import hashlib, json, os, pathlib, subprocess, tempfile, zipfile
+
+          ws = pathlib.Path(os.environ["GITHUB_WORKSPACE"])
+          dist = ws / "dist"
+          ndk = pathlib.Path(os.environ["ANDROID_NDK_HOME"])
+          llvm_bin = ndk / "toolchains/llvm/prebuilt/linux-x86_64/bin"
+          nm = str(llvm_bin / "llvm-nm")
+          readelf = str(llvm_bin / "llvm-readelf")
+          size_bin = str(llvm_bin / "llvm-size")
+
+          maven_version = os.environ["MAVEN_VERSION"]
+          pgo_mode = os.environ["PGO_MODE"]
+          aar_path = dist / f"primjs-{maven_version}.aar"
+
+          REQUIRED_QUICK = [
+              "AllocateQJSValueValue", "CheckObjectCtx", "CheckObjectRt", "DisposeGlobal",
+              "FreeQJSValueValue", "GlobalizeReference", "HEAP_TAG_INNER", "HEAP_TAG_OUTER",
+              "JS_FreeCoverageDumpString", "JS_GetCoverageDumpString", "LEPUS_AllocateMemorySlot",
+              "LEPUS_AtomToCString", "LEPUS_AtomToValue", "LEPUS_Call", "LEPUS_CallConstructor",
+              "LEPUS_DeepCopy", "LEPUS_DeepEqual", "LEPUS_DefinePropertyValue",
+              "LEPUS_DefinePropertyValueStr", "LEPUS_DefinePropertyValueUint32",
+              "LEPUS_DumpMemorySlots", "LEPUS_DupAtom", "LEPUS_Eval", "LEPUS_Eval2",
+              "LEPUS_EvalBinary", "LEPUS_EvalFunction", "LEPUS_Eval_WITH_COVERAGE",
+              "LEPUS_ExecutePendingJob", "LEPUS_FreeAtom", "LEPUS_FreeCString",
+              "LEPUS_FreeContext", "LEPUS_FreeRuntime", "LEPUS_FreeValue", "LEPUS_FreeValueRT",
+              "LEPUS_GetArrayBuffer", "LEPUS_GetContextOpaque", "LEPUS_GetException",
+              "LEPUS_GetGCPauseSuppressionMode", "LEPUS_GetGCTimingInfo", "LEPUS_GetGlobalObject",
+              "LEPUS_GetGlobalVar", "LEPUS_GetHeapSize", "LEPUS_GetLength", "LEPUS_GetOpaque",
+              "LEPUS_GetOwnPropertyNames", "LEPUS_GetPrimjsVersion", "LEPUS_GetPropertyStr",
+              "LEPUS_GetPropertyUint32", "LEPUS_GetPrototype", "LEPUS_GetRuntime",
+              "LEPUS_GetStringCache", "LEPUS_GetStringCache_GC", "LEPUS_GetStringUtf8",
+              "LEPUS_HasProperty", "LEPUS_IsArray", "LEPUS_IsArrayBuffer", "LEPUS_IsError",
+              "LEPUS_IsFunction", "LEPUS_IsGCMode", "LEPUS_IsGCModeDefault", "LEPUS_IsGCModeRT",
+              "LEPUS_IsInstanceOf", "LEPUS_IsMemorySlotTrackingEnabled", "LEPUS_IsNumber",
+              "LEPUS_IterateObject", "LEPUS_MoveUnhandledRejectionToException", "LEPUS_NewArray",
+              "LEPUS_NewArrayBuffer", "LEPUS_NewArrayBufferCopy", "LEPUS_NewArrayWithArgs",
+              "LEPUS_NewAtom", "LEPUS_NewAtomUInt32", "LEPUS_NewBigInt64", "LEPUS_NewBigUint64",
+              "LEPUS_NewCFunction2", "LEPUS_NewCFunctionData", "LEPUS_NewClass",
+              "LEPUS_NewClassID", "LEPUS_NewContext", "LEPUS_NewError", "LEPUS_NewInt64",
+              "LEPUS_NewLepusWrap", "LEPUS_NewObject", "LEPUS_NewObjectClass",
+              "LEPUS_NewObjectWithArgs", "LEPUS_NewRuntimeWithMode",
+              "LEPUS_NewRuntimeWithModeMemoryTrackSlot", "LEPUS_NewString", "LEPUS_NewStringLen",
+              "LEPUS_PageOutGCMemory", "LEPUS_PushObjectCheckTid",
+              "LEPUS_RebindRuntimeMemoryTrackSlot", "LEPUS_ReportExternalSize", "LEPUS_RunGC",
+              "LEPUS_SameValue", "LEPUS_SetContextOpaque", "LEPUS_SetFuncFileName",
+              "LEPUS_SetGCObserver", "LEPUS_SetGCPauseSuppressionMode", "LEPUS_SetGCThreshold",
+              "LEPUS_SetGlobalVar", "LEPUS_SetMaxStackSize", "LEPUS_SetNoStrictMode",
+              "LEPUS_SetOpaque", "LEPUS_SetPropertyInt64", "LEPUS_SetPropertyStr",
+              "LEPUS_SetPropertyUint32", "LEPUS_SetPrototype", "LEPUS_SetRuntimeInfo",
+              "LEPUS_SetStringCache", "LEPUS_SetVirtualStackSize", "LEPUS_StrictEq",
+              "LEPUS_Throw", "LEPUS_ThrowTypeError", "LEPUS_ToBigInt64", "LEPUS_ToBool",
+              "LEPUS_ToCStringLen2", "LEPUS_ToFloat64", "LEPUS_ToInt32", "LEPUS_ToInt64",
+              "LEPUS_TrigGC", "LEPUS_ValueToAtom", "LEPUS_WriteObject",
+              "RegisterLepusRefCallbacks", "RegisterLepusType", "RegisterPrimJSCallbacks",
+              "SetObjectCtxCheckStatus", "SetWeakState", "_Z16set_heap_obj_lenPvi",
+              "_ZN11HandleScope10PushHandleEPv10HandleType", "_ZN11HandleScope13PushLEPUSAtomEj",
+              "_ZN11HandleScope25PushLEPUSValueArrayHandleEP10LEPUSValueib",
+              "_ZN11HandleScopeC1EP12LEPUSContext",
+              "_ZN11HandleScopeC1EP12LEPUSContextPv10HandleType",
+              "_ZN11HandleScopeC1EP12LEPUSRuntime", "_ZN11HandleScopeD1Ev",
+              "js_profile_free_heap_snapshot", "js_profile_take_heap_snapshot_flags",
+              "js_profile_take_heap_snapshot_for_slot", "lepus_free", "lepus_mallocz",
+              "lepus_std_loop", "lre_compile", "lre_exec", "lre_get_capture_count",
+              "unicode_from_utf8",
+          ]
+          REQUIRED_NAPI = [
+              "_ZN4Napi11HandleScopeC1ENS_3EnvE", "_ZN4Napi11HandleScopeD1Ev",
+              "_ZN4Napi12ContextScopeC1ENS_3EnvE", "_ZN4Napi12ContextScopeD1Ev",
+              "_ZN4Napi3Env15GetInstanceDataEm",
+              "_ZN4Napi3Env15SetInstanceDataEmPvPFvP10napi_env__S1_S1_ES1_",
+              "_ZN4Napi4NAPI15CreateReferenceEP10napi_env__P12napi_value__j",
+              "_ZN4Napi4NAPI15DeleteReferenceEP10napi_env__P10napi_ref__",
+              "_ZN4Napi4NAPI17GetReferenceValueEP10napi_env__P10napi_ref__",
+              "_ZN4Napi5Error3NewEP10napi_env__PKc", "_ZN4Napi6Object3NewEP10napi_env__",
+              "_ZN4Napi6Object3SetEPKcP12napi_value__", "_ZN4Napi6Object6DeleteEPKc",
+              "_ZN4Napi8Function3NewEP10napi_env__PFNS_5ValueERKNS_12CallbackInfoEEPKcPv",
+              "_ZN4Napi9TypeError3NewEP10napi_env__PKc", "_ZNK4Napi3Env6GlobalEv",
+              "_ZNK4Napi3Env9UndefinedEv",
+              "_ZNK4Napi5Error26ThrowAsJavaScriptExceptionEv",
+              "_ZNK4Napi5Value10IsFunctionEv", "_ZNK4Napi5Value11IsUndefinedEv",
+              "_ZNK4Napi5Value6IsNullEv", "_ZNK4Napi5Value8IsObjectEv",
+              "_ZNK4Napi5Value8IsStringEv", "_ZNK4Napi5Value8ToStringEv",
+              "_ZNK4Napi6Number11Uint32ValueEv", "_ZNK4Napi6Object3GetEPKc",
+              "_ZNK4Napi6Object3GetEj", "_ZNK4Napi6Object3HasEPKc",
+              "_ZNK4Napi6String9Utf8ValueEv",
+              "_ZNK4Napi8Function4CallEmPKP12napi_value__", "napi_attach_quickjs",
+              "napi_attach_runtime_with_configuration", "napi_create_runtime_configuration",
+              "napi_delete_runtime_configuration", "napi_detach_quickjs",
+              "napi_detach_runtime", "napi_find_module", "napi_free_env", "napi_new_env",
+              "napi_runtime_config_foreground_handler", "napi_setup_loader",
+          ]
+
+          def defined_dyn_syms(path):
+              out = subprocess.check_output([nm, "-D", "--defined-only", str(path)], text=True)
+              syms = set()
+              for line in out.splitlines():
+                  parts = line.strip().split()
+                  if parts:
+                      syms.add(parts[-1])
+              return syms
+
+          audit = {}
+          abis = [a.strip() for a in os.environ["ABI_LIST"].split(",") if a.strip()]
+          if "arm64-v8a" in abis:
+              with tempfile.TemporaryDirectory() as td:
+                  with zipfile.ZipFile(aar_path) as z:
+                      quick_so = pathlib.Path(z.extract("jni/arm64-v8a/libquick.so", td))
+                      napi_so = pathlib.Path(z.extract("jni/arm64-v8a/libnapi.so", td))
+                      classes_jar = pathlib.Path(z.extract("classes.jar", td))
+                  with zipfile.ZipFile(classes_jar) as cj:
+                      has_pgo_java = any("PrimjsPgo.class" in n for n in cj.namelist())
+                  quick_syms = defined_dyn_syms(quick_so)
+                  napi_syms = defined_dyn_syms(napi_so)
+                  missing_quick = sorted(set(REQUIRED_QUICK) - quick_syms)
+                  missing_napi = sorted(set(REQUIRED_NAPI) - napi_syms)
+                  size_out = subprocess.check_output([size_bin, str(quick_so)], text=True).strip()
+                  sections_out = subprocess.check_output([readelf, "-S", str(quick_so)], text=True)
+                  has_prf_cnts = "__llvm_prf_cnts" in sections_out
+                  has_pgo_quick_jni = "Java_io_volta_primjs_PrimjsPgo_flush" in quick_syms
+                  has_pgo_napi_jni = "Java_io_volta_primjs_PrimjsPgo_nativeFlushNapi" in napi_syms
+
+                  unstripped = list((ws / "Android/app/build/intermediates/cmake").rglob("arm64-v8a/libquick.so"))
+                  internal_features = {}
+                  if unstripped:
+                      all_syms = subprocess.check_output([nm, "--defined-only", str(unstripped[0])], text=True)
+                      internal_features = {
+                          "unstripped_bytes": unstripped[0].stat().st_size,
+                          "has_primjs_dispatch_table": "primjs_dispatch_table" in all_syms,
+                          "has_JS_NewRuntime_GC": "JS_NewRuntime_GC" in all_syms,
+                          "has_ROS_Allocator": "RosAllocImpl" in all_syms or "AllocSpace" in all_syms,
+                      }
+
+                  audit = {
+                      "libquick_bytes": quick_so.stat().st_size,
+                      "libnapi_bytes": napi_so.stat().st_size,
+                      "libquick_dyn_sym_count": len(quick_syms),
+                      "libnapi_dyn_sym_count": len(napi_syms),
+                      "lynx_required_quick_present": len(REQUIRED_QUICK) - len(missing_quick),
+                      "lynx_required_quick_total": len(REQUIRED_QUICK),
+                      "lynx_required_quick_missing": missing_quick,
+                      "lynx_required_napi_present": len(REQUIRED_NAPI) - len(missing_napi),
+                      "lynx_required_napi_total": len(REQUIRED_NAPI),
+                      "lynx_required_napi_missing": missing_napi,
+                      "has_pgo_java": has_pgo_java,
+                      "has_pgo_quick_jni": has_pgo_quick_jni,
+                      "has_pgo_napi_jni": has_pgo_napi_jni,
+                      "has_llvm_prf_cnts": has_prf_cnts,
+                      "internal_features": internal_features,
+                      "llvm_size": size_out,
+                  }
+
+                  assert not missing_quick, f"Missing libquick.so symbols: {missing_quick}"
+                  assert not missing_napi, f"Missing libnapi.so symbols: {missing_napi}"
+                  if internal_features:
+                      assert internal_features["has_primjs_dispatch_table"], "primjs_dispatch_table missing!"
+                      assert internal_features["has_JS_NewRuntime_GC"], "JS_NewRuntime_GC missing!"
+                  if pgo_mode == "generate":
+                      assert has_pgo_java, "PrimjsPgo.class missing in pgo_mode=generate!"
+                      assert has_pgo_quick_jni, "PrimjsPgo.flush JNI symbol missing in libquick.so!"
+                      assert has_pgo_napi_jni, "PrimjsPgo.nativeFlushNapi JNI symbol missing in libnapi.so!"
+                      assert has_prf_cnts, "__llvm_prf_cnts section missing in libquick.so!"
+                  else:
+                      assert not has_pgo_java, "PrimjsPgo.class leaked into non-generate build!"
+                      assert not has_pgo_quick_jni, "PrimjsPgo JNI symbol leaked into non-generate libquick.so!"
+                      assert not has_pgo_napi_jni, "PrimjsPgo JNI symbol leaked into non-generate libnapi.so!"
+                      assert not has_prf_cnts, "__llvm_prf_cnts leaked into non-generate libquick.so!"
+
           files = {}
           for p in sorted(dist.iterdir()):
               if p.is_file():
@@ -212,9 +457,12 @@ jobs:
               "sha": os.environ["GITHUB_SHA"],
               "ref": os.environ["GITHUB_REF"],
               "run_id": os.environ["GITHUB_RUN_ID"],
-              "abi_list": "${{ inputs.abi_list }}",
-              "release_tag": "${{ steps.meta.outputs.release_tag }}",
-              "maven_version": "${{ steps.meta.outputs.maven_version }}",
+              "abi_list": os.environ["ABI_LIST"],
+              "pgo_mode": pgo_mode,
+              "enable_quickjs_debugger": os.environ["ENABLE_QUICKJS_DEBUGGER"],
+              "release_tag": os.environ["RELEASE_TAG"],
+              "maven_version": maven_version,
+              "arm64_audit": audit,
               "files": files,
           }
           (dist / "build-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
@@ -246,6 +494,8 @@ jobs:
           - Commit: \`${GITHUB_SHA}\`
           - Branch/Ref: \`${GITHUB_REF}\`
           - ABIs: \`${{ inputs.abi_list }}\`
+          - PGO Mode: \`${{ inputs.pgo_mode }}\`
+          - QuickJS Debugger: \`${{ inputs.enable_quickjs_debugger }}\`
           - Maven Version: \`${MAVEN_VERSION}\`
           - Modules: \`primjs\`, \`primjsWasm\`
           - Workflow Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}

@@ -38,6 +38,8 @@ option(ENABLE_NAPI_ADAPTER_TESTS "Build Node-API adapter tests" OFF)
 option(ENABLE_BUILD_AAR "Enable build aar" OFF)
 option(ENABLE_VIRTUAL_STACK "Enable use virtual sp" OFF)
 option(ENABLE_GEN_EMBEDDED "Enable gen snapshot assemble file " OFF)
+set(VOLTA_PGO_MODE "none" CACHE STRING "Clang PGO mode: none, generate, or use")
+set(VOLTA_PGO_PROFILE "" CACHE FILEPATH "Absolute path to merged .profdata file for VOLTA_PGO_MODE=use")
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Android" AND CMAKE_BUILD_TYPE STREQUAL "Release")
   set(PRIMJS_OPT_FLAGS "-O3 -flto=thin")
@@ -89,6 +91,27 @@ else()
       "${CMAKE_SHARED_LINKER_FLAGS} -Wl,-Bsymbolic -Wl,--warn-shared-textrel \
       -Wl,--exclude-libs,ALL,--gc-sections -Wl,--build-id=sha1 ${PRIMJS_LINK_OPT_FLAGS} \
       -Wl,--icf=all -Wl,-Map=output.map")
+endif()
+
+if(VOLTA_PGO_MODE STREQUAL "generate")
+  message(STATUS "Volta PGO: enabling instrumentation (-fprofile-generate)")
+  add_definitions(-DVOLTA_PGO_GENERATE)
+  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fprofile-generate")
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fprofile-generate")
+  set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -fprofile-generate")
+elseif(VOLTA_PGO_MODE STREQUAL "use")
+  if(NOT VOLTA_PGO_PROFILE OR NOT EXISTS "${VOLTA_PGO_PROFILE}")
+    message(FATAL_ERROR
+            "VOLTA_PGO_MODE=use requires an existing VOLTA_PGO_PROFILE file (got: '${VOLTA_PGO_PROFILE}')")
+  endif()
+  message(STATUS "Volta PGO: applying profile ${VOLTA_PGO_PROFILE}")
+  set(VOLTA_PGO_USE_FLAGS
+      "-fprofile-use=${VOLTA_PGO_PROFILE} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date")
+  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${VOLTA_PGO_USE_FLAGS}")
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${VOLTA_PGO_USE_FLAGS}")
+elseif(NOT VOLTA_PGO_MODE STREQUAL "none")
+  message(FATAL_ERROR
+          "Unsupported VOLTA_PGO_MODE='${VOLTA_PGO_MODE}' (expected none|generate|use)")
 endif()
 
 add_definitions(-DEMSCRIPTEN)
@@ -378,6 +401,14 @@ if(ENABLE_BUILD_AAR)
   set(quickjs_sources
       ${quickjs_sources}
       "${CMAKE_CURRENT_SOURCE_DIR}/src/basic/log/primjs_logging.cc")
+  if(VOLTA_PGO_MODE STREQUAL "generate")
+    set(quickjs_sources
+        ${quickjs_sources}
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/basic/pgo/primjs_pgo_jni.cc")
+    set(napi_sources
+        ${napi_sources}
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/basic/pgo/primjs_pgo_napi_jni.cc")
+  endif()
 
   add_library(quick SHARED ${quickjs_sources})
   add_library(napi SHARED ${napi_sources})
