@@ -26,8 +26,12 @@ android {
                         ?: "false").toString().trim()
                 def resolvedPgoMode = (rootProject.findProperty("pgoMode") ?: "none").toString().trim()
                 def resolvedPgoProfile = (rootProject.findProperty("pgoProfile") ?: "").toString().trim()
+                def resolvedEnableLto = (rootProject.findProperty("enableLto")
+                        ?: project.findProperty("enable_lto")
+                        ?: (resolvedPgoMode == "use" ? "true" : "false")).toString().trim()
+                def resolvedCompilerLauncher = (rootProject.findProperty("compilerLauncher") ?: "").toString().trim()
                 cppFlags '-std=c++17'
-                arguments(
+                def cmakeArgs = [
                         '-DANDROID_PLATFORM=android-26',
                         '-DANDROID_TOOLCHAIN=clang',
                         '-DANDROID_LD=lld',
@@ -38,6 +42,7 @@ android {
                         '-DENABLE_CODECACHE='+enable_codecache,
                         '-DCACHE_PROFILE='+cache_profile,
                         '-DENABLE_QUICKJS_DEBUGGER='+resolvedEnableQuickjsDebugger,
+                        '-DVOLTA_ENABLE_LTO='+(resolvedEnableLto == "true" || resolvedEnableLto == "ON" ? "ON" : "OFF"),
                         '-DVOLTA_PGO_MODE='+resolvedPgoMode,
                         '-DVOLTA_PGO_PROFILE='+resolvedPgoProfile,
                         '-DENABLE_MEM='+enable_mem,
@@ -47,9 +52,14 @@ android {
                         '-DENABLE_COMPATIBLE_MM='+enable_compatible_mm,
                         '-DENABLE_GC_LOG='+enable_gc_log,
                         '-DJS_V8_LIBRARY='+"${projectDir}/build/jniLibs/v8so/jni/",
-                        '-DENABLE_BUILD_AAR=TRUE', 
+                        '-DENABLE_BUILD_AAR=TRUE',
                         '-LH'
-                )
+                ]
+                if (resolvedCompilerLauncher) {
+                    cmakeArgs.add('-DCMAKE_C_COMPILER_LAUNCHER='+resolvedCompilerLauncher)
+                    cmakeArgs.add('-DCMAKE_CXX_COMPILER_LAUNCHER='+resolvedCompilerLauncher)
+                }
+                arguments(*cmakeArgs)
                 targets "napi", "quick", "napi_v8", "napi_adapter"
             }
             ndk {

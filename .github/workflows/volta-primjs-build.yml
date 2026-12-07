@@ -37,9 +37,17 @@ on:
         required: false
         default: false
         type: boolean
+      enable_lto:
+        description: 'Enable ThinLTO (false by default for fast dev builds; auto-enabled when pgo_mode=use)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
+
+env:
+  SCCACHE_GHA_ENABLED: 'true'
 
 jobs:
   android-primjs-aar:
@@ -206,13 +214,22 @@ jobs:
           set -euo pipefail
           bash tools/hab sync . -f
 
+      - name: Setup sccache (GitHub Actions Cache)
+        uses: mozilla-actions/sccache-action@v0.0.9
+
       - name: Build and publish PrimJS Release AARs
         shell: bash
         run: |
           set -euo pipefail
+          EFFECTIVE_LTO="${{ inputs.enable_lto }}"
+          if [ "${{ inputs.pgo_mode }}" = "use" ]; then
+            EFFECTIVE_LTO="true"
+          fi
           GRADLE_ARGS=(
             -PabiList="${{ inputs.abi_list }}"
             -PenableQuickjsDebugger="${{ inputs.enable_quickjs_debugger }}"
+            -PenableLto="${EFFECTIVE_LTO}"
+            -PcompilerLauncher="sccache"
             -PpgoMode="${{ inputs.pgo_mode }}"
           )
           if [ "${{ inputs.pgo_mode }}" = "use" ]; then
@@ -225,6 +242,7 @@ jobs:
             :PrimjsWasm:assembleRelease \
             "${GRADLE_ARGS[@]}" \
             --no-daemon
+          sccache --show-stats || true
           ./gradlew \
             :app:publishReleasePublicationToMavenRepository \
             :PrimjsWasm:publishReleasePublicationToMavenRepository \
