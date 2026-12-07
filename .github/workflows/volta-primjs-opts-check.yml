@@ -1,0 +1,402 @@
+name: Volta PrimJS Options Audit
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - exp/primjs-opts
+
+permissions:
+  contents: read
+
+jobs:
+  linux-unit-tests:
+    name: Linux Unit Tests (${{ matrix.variant }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: baseline
+            gn_args: 'enable_unittests=true is_asan=true use_lepusng=true use_lepusng_bytecode_opt=false enable_compatible_mm=false use_rtti=true is_debug=true enable_quickjs_debugger=true target_os="linux"'
+            run_debug_test: "true"
+          - variant: bytecode_opt
+            gn_args: 'enable_unittests=true is_asan=true use_lepusng=true use_lepusng_bytecode_opt=true enable_compatible_mm=false use_rtti=true is_debug=true enable_quickjs_debugger=true target_os="linux"'
+            run_debug_test: "true"
+          - variant: no_debugger
+            gn_args: 'enable_unittests=true is_asan=false use_lepusng=true use_lepusng_bytecode_opt=false enable_compatible_mm=false use_rtti=true is_debug=false enable_quickjs_debugger=false target_os="linux"'
+            run_debug_test: "false"
+    steps:
+      - name: Checkout suisanka/primjs
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Cache Habitat dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.habitat_cache/habitat
+            ~/.habitat_cache/git
+            ~/.habitat_cache/objects
+          key: ${{ runner.os }}-${{ runner.arch }}-primjs-habitat-v1-${{ hashFiles('.habitat', 'DEPS', 'tools/hab') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-primjs-habitat-v1-
+
+      - name: Sync Habitat dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          source tools/envsetup.sh
+          bash tools/hab sync . -f
+
+      - name: Build test binaries (${{ matrix.variant }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          source tools/envsetup.sh
+          OUT="out/audit_${{ matrix.variant }}"
+          gn gen "$OUT" --args='${{ matrix.gn_args }}'
+          TARGETS="qjs run_test262 quickjs_unittest napi_unittest heap_unittest"
+          if [ "${{ matrix.run_debug_test }}" = "true" ]; then
+            TARGETS="$TARGETS qjs_debug_test"
+          fi
+          ninja -C "$OUT" $TARGETS
+
+      - name: Run unit tests & test262 (${{ matrix.variant }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="out/audit_${{ matrix.variant }}"
+          SUMMARY_DIR="$GITHUB_WORKSPACE/audit_out"
+          mkdir -p "$SUMMARY_DIR"
+
+          echo "=== quickjs_unittest ==="
+          "./${OUT}/quickjs_unittest" | tee "$SUMMARY_DIR/quickjs_unittest.log"
+
+          if [ "${{ matrix.run_debug_test }}" = "true" ]; then
+            echo "=== qjs_debug_test ==="
+            "./${OUT}/qjs_debug_test" | tee "$SUMMARY_DIR/qjs_debug_test.log"
+          fi
+
+          echo "=== napi_unittest ==="
+          "./${OUT}/napi_unittest" | tee "$SUMMARY_DIR/napi_unittest.log"
+
+          echo "=== heap_unittest ==="
+          "./${OUT}/heap_unittest" | tee "$SUMMARY_DIR/heap_unittest.log"
+
+          echo "=== run_quickjs_unittests.py ==="
+          python3 tools/ci/run_quickjs_unittests.py -b "${OUT}" | tee "$SUMMARY_DIR/qjs_js_tests.log"
+
+          echo "=== run_test262 ==="
+          "./${OUT}/run_test262" -m -a -c "${OUT}/quickjs_test/test262.conf" | tee "$SUMMARY_DIR/test262.log"
+
+          echo "=== SUMMARY (${{ matrix.variant }}) ==="
+          grep -E "(\[  PASSED  \]|\[  FAILED  \]|\[  SKIPPED \]|Test passed|Result:)" "$SUMMARY_DIR"/*.log || true
+
+      - name: Upload Linux test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-tests-${{ matrix.variant }}
+          path: audit_out/*
+          retention-days: 7
+
+  android-arm64-symbol-audit:
+    name: Android arm64 Release & ABI Audit (${{ matrix.variant }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: baseline
+            gradle_props: "-Penable_lepusng_bytecode_opt=false -Penable_quickjs_debugger=true -Penable_compatible_mm=true"
+          - variant: bytecode_opt
+            gradle_props: "-Penable_lepusng_bytecode_opt=true -Penable_quickjs_debugger=true -Penable_compatible_mm=true"
+          - variant: no_debugger
+            gradle_props: "-Penable_lepusng_bytecode_opt=false -Penable_quickjs_debugger=false -Penable_compatible_mm=true"
+          - variant: no_compatible_mm
+            gradle_props: "-Penable_lepusng_bytecode_opt=false -Penable_quickjs_debugger=true -Penable_compatible_mm=false"
+    steps:
+      - name: Checkout suisanka/primjs
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+          for dir in /var/lib/docker /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/share/swift; do
+            if [ -d "$dir" ]; then
+              sudo rm -rf "$dir"
+            fi
+          done
+          sudo apt-get clean >/dev/null 2>&1 || true
+
+      - name: Setup JDK 11
+        uses: actions/setup-java@v5
+        with:
+          java-version: '11'
+          distribution: 'zulu'
+
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-${{ runner.arch }}-primjs-gradle-jdk11-v1-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-primjs-gradle-jdk11-v1-
+
+      - name: Setup Android SDK, NDK, and CMake
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/21.4.7075529" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-30" "build-tools;30.0.3" "cmake;3.18.1" "ndk;21.4.7075529"
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.14.0'
+
+      - name: Cache npm packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-${{ runner.arch }}-primjs-npm-v1-${{ hashFiles('packages/weak-node-api/package*.json') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-primjs-npm-v1-
+
+      - name: Cache Habitat dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.habitat_cache/habitat
+            ~/.habitat_cache/git
+            ~/.habitat_cache/objects
+          key: ${{ runner.os }}-${{ runner.arch }}-primjs-habitat-v1-${{ hashFiles('.habitat', 'DEPS', 'tools/hab') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-primjs-habitat-v1-
+
+      - name: Prepare weak-node-api headers
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/packages/weak-node-api"
+          npm install
+          npm run prepare:headers
+
+      - name: Sync Habitat dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash tools/hab sync . -f
+
+      - name: Build Android arm64-v8a Release AAR (${{ matrix.variant }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          pushd Android
+          chmod +x ./gradlew
+          ./gradlew :app:assembleRelease \
+            -PabiList=arm64-v8a \
+            ${{ matrix.gradle_props }} \
+            --no-daemon
+          popd
+
+      - name: Audit ELF sizes, sections, internal features, and liblynx.so ABI symbols
+        shell: bash
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess, tempfile, zipfile
+
+          ws = pathlib.Path(os.environ["GITHUB_WORKSPACE"])
+          ndk = pathlib.Path(os.environ["ANDROID_NDK_HOME"])
+          llvm_bin = ndk / "toolchains/llvm/prebuilt/linux-x86_64/bin"
+          nm = str(llvm_bin / "llvm-nm")
+          readelf = str(llvm_bin / "llvm-readelf")
+          size_bin = str(llvm_bin / "llvm-size")
+
+          aar_path = ws / "Android/app/build/outputs/aar/primjs-release.aar"
+          assert aar_path.exists(), f"Missing AAR: {aar_path}"
+
+          # Exact 146 libquick.so + 41 libnapi.so symbols imported by Release arm64-v8a liblynx.so
+          # (extracted from lynx-4.5.0-volta-4.5-m2-f1.aar).
+          REQUIRED_QUICK = [
+              "AllocateQJSValueValue", "CheckObjectCtx", "CheckObjectRt", "DisposeGlobal",
+              "FreeQJSValueValue", "GlobalizeReference", "HEAP_TAG_INNER", "HEAP_TAG_OUTER",
+              "JS_FreeCoverageDumpString", "JS_GetCoverageDumpString", "LEPUS_AllocateMemorySlot",
+              "LEPUS_AtomToCString", "LEPUS_AtomToValue", "LEPUS_Call", "LEPUS_CallConstructor",
+              "LEPUS_DeepCopy", "LEPUS_DeepEqual", "LEPUS_DefinePropertyValue",
+              "LEPUS_DefinePropertyValueStr", "LEPUS_DefinePropertyValueUint32",
+              "LEPUS_DumpMemorySlots", "LEPUS_DupAtom", "LEPUS_Eval", "LEPUS_Eval2",
+              "LEPUS_EvalBinary", "LEPUS_EvalFunction", "LEPUS_Eval_WITH_COVERAGE",
+              "LEPUS_ExecutePendingJob", "LEPUS_FreeAtom", "LEPUS_FreeCString",
+              "LEPUS_FreeContext", "LEPUS_FreeRuntime", "LEPUS_FreeValue", "LEPUS_FreeValueRT",
+              "LEPUS_GetArrayBuffer", "LEPUS_GetContextOpaque", "LEPUS_GetException",
+              "LEPUS_GetGCPauseSuppressionMode", "LEPUS_GetGCTimingInfo", "LEPUS_GetGlobalObject",
+              "LEPUS_GetGlobalVar", "LEPUS_GetHeapSize", "LEPUS_GetLength", "LEPUS_GetOpaque",
+              "LEPUS_GetOwnPropertyNames", "LEPUS_GetPrimjsVersion", "LEPUS_GetPropertyStr",
+              "LEPUS_GetPropertyUint32", "LEPUS_GetPrototype", "LEPUS_GetRuntime",
+              "LEPUS_GetStringCache", "LEPUS_GetStringCache_GC", "LEPUS_GetStringUtf8",
+              "LEPUS_HasProperty", "LEPUS_IsArray", "LEPUS_IsArrayBuffer", "LEPUS_IsError",
+              "LEPUS_IsFunction", "LEPUS_IsGCMode", "LEPUS_IsGCModeDefault", "LEPUS_IsGCModeRT",
+              "LEPUS_IsInstanceOf", "LEPUS_IsMemorySlotTrackingEnabled", "LEPUS_IsNumber",
+              "LEPUS_IterateObject", "LEPUS_MoveUnhandledRejectionToException", "LEPUS_NewArray",
+              "LEPUS_NewArrayBuffer", "LEPUS_NewArrayBufferCopy", "LEPUS_NewArrayWithArgs",
+              "LEPUS_NewAtom", "LEPUS_NewAtomUInt32", "LEPUS_NewBigInt64", "LEPUS_NewBigUint64",
+              "LEPUS_NewCFunction2", "LEPUS_NewCFunctionData", "LEPUS_NewClass",
+              "LEPUS_NewClassID", "LEPUS_NewContext", "LEPUS_NewError", "LEPUS_NewInt64",
+              "LEPUS_NewLepusWrap", "LEPUS_NewObject", "LEPUS_NewObjectClass",
+              "LEPUS_NewObjectWithArgs", "LEPUS_NewRuntimeWithMode",
+              "LEPUS_NewRuntimeWithModeMemoryTrackSlot", "LEPUS_NewString", "LEPUS_NewStringLen",
+              "LEPUS_PageOutGCMemory", "LEPUS_PushObjectCheckTid",
+              "LEPUS_RebindRuntimeMemoryTrackSlot", "LEPUS_ReportExternalSize", "LEPUS_RunGC",
+              "LEPUS_SameValue", "LEPUS_SetContextOpaque", "LEPUS_SetFuncFileName",
+              "LEPUS_SetGCObserver", "LEPUS_SetGCPauseSuppressionMode", "LEPUS_SetGCThreshold",
+              "LEPUS_SetGlobalVar", "LEPUS_SetMaxStackSize", "LEPUS_SetNoStrictMode",
+              "LEPUS_SetOpaque", "LEPUS_SetPropertyInt64", "LEPUS_SetPropertyStr",
+              "LEPUS_SetPropertyUint32", "LEPUS_SetPrototype", "LEPUS_SetRuntimeInfo",
+              "LEPUS_SetStringCache", "LEPUS_SetVirtualStackSize", "LEPUS_StrictEq",
+              "LEPUS_Throw", "LEPUS_ThrowTypeError", "LEPUS_ToBigInt64", "LEPUS_ToBool",
+              "LEPUS_ToCStringLen2", "LEPUS_ToFloat64", "LEPUS_ToInt32", "LEPUS_ToInt64",
+              "LEPUS_TrigGC", "LEPUS_ValueToAtom", "LEPUS_WriteObject",
+              "RegisterLepusRefCallbacks", "RegisterLepusType", "RegisterPrimJSCallbacks",
+              "SetObjectCtxCheckStatus", "SetWeakState", "_Z16set_heap_obj_lenPvi",
+              "_ZN11HandleScope10PushHandleEPv10HandleType", "_ZN11HandleScope13PushLEPUSAtomEj",
+              "_ZN11HandleScope25PushLEPUSValueArrayHandleEP10LEPUSValueib",
+              "_ZN11HandleScopeC1EP12LEPUSContext",
+              "_ZN11HandleScopeC1EP12LEPUSContextPv10HandleType",
+              "_ZN11HandleScopeC1EP12LEPUSRuntime", "_ZN11HandleScopeD1Ev",
+              "js_profile_free_heap_snapshot", "js_profile_take_heap_snapshot_flags",
+              "js_profile_take_heap_snapshot_for_slot", "lepus_free", "lepus_mallocz",
+              "lepus_std_loop", "lre_compile", "lre_exec", "lre_get_capture_count",
+              "unicode_from_utf8",
+          ]
+          REQUIRED_NAPI = [
+              "_ZN4Napi11HandleScopeC1ENS_3EnvE", "_ZN4Napi11HandleScopeD1Ev",
+              "_ZN4Napi12ContextScopeC1ENS_3EnvE", "_ZN4Napi12ContextScopeD1Ev",
+              "_ZN4Napi3Env15GetInstanceDataEm",
+              "_ZN4Napi3Env15SetInstanceDataEmPvPFvP10napi_env__S1_S1_ES1_",
+              "_ZN4Napi4NAPI15CreateReferenceEP10napi_env__P12napi_value__j",
+              "_ZN4Napi4NAPI15DeleteReferenceEP10napi_env__P10napi_ref__",
+              "_ZN4Napi4NAPI17GetReferenceValueEP10napi_env__P10napi_ref__",
+              "_ZN4Napi5Error3NewEP10napi_env__PKc", "_ZN4Napi6Object3NewEP10napi_env__",
+              "_ZN4Napi6Object3SetEPKcP12napi_value__", "_ZN4Napi6Object6DeleteEPKc",
+              "_ZN4Napi8Function3NewEP10napi_env__PFNS_5ValueERKNS_12CallbackInfoEEPKcPv",
+              "_ZN4Napi9TypeError3NewEP10napi_env__PKc", "_ZNK4Napi3Env6GlobalEv",
+              "_ZNK4Napi3Env9UndefinedEv",
+              "_ZNK4Napi5Error26ThrowAsJavaScriptExceptionEv",
+              "_ZNK4Napi5Value10IsFunctionEv", "_ZNK4Napi5Value11IsUndefinedEv",
+              "_ZNK4Napi5Value6IsNullEv", "_ZNK4Napi5Value8IsObjectEv",
+              "_ZNK4Napi5Value8IsStringEv", "_ZNK4Napi5Value8ToStringEv",
+              "_ZNK4Napi6Number11Uint32ValueEv", "_ZNK4Napi6Object3GetEPKc",
+              "_ZNK4Napi6Object3GetEj", "_ZNK4Napi6Object3HasEPKc",
+              "_ZNK4Napi6String9Utf8ValueEv",
+              "_ZNK4Napi8Function4CallEmPKP12napi_value__", "napi_attach_quickjs",
+              "napi_attach_runtime_with_configuration", "napi_create_runtime_configuration",
+              "napi_delete_runtime_configuration", "napi_detach_quickjs",
+              "napi_detach_runtime", "napi_find_module", "napi_free_env", "napi_new_env",
+              "napi_runtime_config_foreground_handler", "napi_setup_loader",
+          ]
+
+          def defined_dyn_syms(path):
+              out = subprocess.check_output([nm, "-D", "--defined-only", str(path)], text=True)
+              syms = set()
+              for line in out.splitlines():
+                  parts = line.strip().split()
+                  if parts:
+                      syms.add(parts[-1])
+              return syms
+
+          with tempfile.TemporaryDirectory() as td:
+              with zipfile.ZipFile(aar_path) as z:
+                  quick_so = pathlib.Path(z.extract("jni/arm64-v8a/libquick.so", td))
+                  napi_so = pathlib.Path(z.extract("jni/arm64-v8a/libnapi.so", td))
+
+              quick_syms = defined_dyn_syms(quick_so)
+              napi_syms = defined_dyn_syms(napi_so)
+
+              missing_quick = sorted(set(REQUIRED_QUICK) - quick_syms)
+              missing_napi = sorted(set(REQUIRED_NAPI) - napi_syms)
+
+              size_out = subprocess.check_output([size_bin, str(quick_so)], text=True)
+              readelf_out = subprocess.check_output([readelf, "-S", str(quick_so)], text=True)
+
+              # Inspect unstripped cmake libquick.so to check internal features
+              unstripped = list((ws / "Android/app/build/intermediates/cmake").rglob("arm64-v8a/libquick.so"))
+              internal_features = {}
+              if unstripped:
+                  all_syms_out = subprocess.check_output([nm, "--defined-only", str(unstripped[0])], text=True)
+                  internal_features = {
+                      "unstripped_bytes": unstripped[0].stat().st_size,
+                      "has_primjs_dispatch_table": "primjs_dispatch_table" in all_syms_out,
+                      "has_JS_NewRuntime_GC": "JS_NewRuntime_GC" in all_syms_out,
+                      "has_ROS_Allocator": "RosAllocImpl" in all_syms_out or "AllocSpace" in all_syms_out,
+                      "has_lepusng_opt_post_pipeline": "lepusng_run_bytecode_post_pipeline" in all_syms_out,
+                      "has_InstallDebuggerBcHandler": "InstallDebuggerBcHandler" in all_syms_out,
+                      "has_PrepareQJSDebugger": "PrepareQJSDebugger" in all_syms_out,
+                      "has_QuickJSDebugger": "Debugger" in all_syms_out,
+                  }
+
+              report = {
+                  "variant": os.environ["VARIANT"],
+                  "aar_bytes": aar_path.stat().st_size,
+                  "libquick_bytes": quick_so.stat().st_size,
+                  "libnapi_bytes": napi_so.stat().st_size,
+                  "libquick_dyn_sym_count": len(quick_syms),
+                  "libnapi_dyn_sym_count": len(napi_syms),
+                  "lynx_required_quick_total": len(REQUIRED_QUICK),
+                  "lynx_required_quick_missing_count": len(missing_quick),
+                  "lynx_required_quick_missing": missing_quick,
+                  "lynx_required_napi_total": len(REQUIRED_NAPI),
+                  "lynx_required_napi_missing_count": len(missing_napi),
+                  "lynx_required_napi_missing": missing_napi,
+                  "internal_features": internal_features,
+                  "llvm_size": size_out.strip(),
+              }
+
+              out_dir = ws / "audit_out"
+              out_dir.mkdir(exist_ok=True)
+              (out_dir / f"android_{os.environ['VARIANT']}.json").write_text(json.dumps(report, indent=2) + "\n")
+              (out_dir / f"libquick_syms_{os.environ['VARIANT']}.txt").write_text("\n".join(sorted(quick_syms)) + "\n")
+
+              print(json.dumps(report, indent=2))
+              print("\n=== llvm-readelf -S libquick.so ===")
+              print(readelf_out)
+              if missing_quick or missing_napi:
+                  print("WARNING: MISSING SYMBOLS DETECTED!")
+          PY
+
+      - name: Upload Android audit artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-audit-${{ matrix.variant }}
+          path: audit_out/*
+          retention-days: 7

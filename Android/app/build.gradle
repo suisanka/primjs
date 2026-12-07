@@ -30,6 +30,7 @@ android {
                         '-DANDROID_STL='+getCppLib(),
                         '-DENABLE_LITE='+enable_lite,
                         '-DENABLE_LEPUSNG='+enable_lepusng,
+                        '-DENABLE_LEPUSNG_BYTECODE_OPT='+enable_lepusng_bytecode_opt,
                         '-DENABLE_CODECACHE='+enable_codecache,
                         '-DCACHE_PROFILE='+cache_profile,
                         '-DENABLE_QUICKJS_DEBUGGER='+enable_quickjs_debugger,
