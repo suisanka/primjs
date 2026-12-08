@@ -578,14 +578,21 @@ Pod::Spec.new do |s|
   s.default_subspecs      = 'quickjs'
 
   s.subspec 'log' do |sp|
+    sp.vendored_frameworks = 'PrimJS/Frameworks/PrimJS.xcframework'
+    sp.preserve_paths      = 'PrimJS/Headers/src/basic/log/*.h'
   end
 
   s.subspec 'quickjs' do |sp|
-    sp.dependency 'PrimJS/log'
+    sp.dependency     'PrimJS/log'
+    sp.preserve_paths = [
+      'PrimJS/Headers/src/interpreter/quickjs/include/*.h',
+      'PrimJS/Headers/src/gc/*.h',
+    ]
   end
 
   s.subspec 'quickjs_debugger' do |sp|
-    sp.dependency 'PrimJS/quickjs'
+    sp.dependency     'PrimJS/quickjs'
+    sp.preserve_paths = 'PrimJS/Headers/src/inspector/*.h'
   end
 
   s.subspec 'quickjs_heapprofiler' do |sp|
@@ -598,27 +605,37 @@ Pod::Spec.new do |s|
 
   s.subspec 'napi' do |sp|
     sp.subspec 'core' do |ssp|
+      ssp.vendored_frameworks = 'PrimJS/Frameworks/PrimJS.xcframework'
+      ssp.preserve_paths      = [
+        'PrimJS/Headers/src/napi/*.h',
+        'PrimJS/Headers/src/napi/common/*.h',
+        'PrimJS/Headers/src/napi/internal/*.h',
+      ]
     end
 
     sp.subspec 'env' do |ssp|
-      ssp.dependency 'PrimJS/napi/core'
+      ssp.dependency     'PrimJS/napi/core'
+      ssp.preserve_paths = 'PrimJS/Headers/src/napi/env/*.h'
     end
 
     sp.subspec 'quickjs' do |ssp|
-      ssp.dependency 'PrimJS/napi/env'
-      ssp.dependency 'PrimJS/quickjs'
+      ssp.dependency     'PrimJS/napi/env'
+      ssp.dependency     'PrimJS/quickjs'
+      ssp.preserve_paths = 'PrimJS/Headers/src/napi/quickjs/*.h'
     end
 
     sp.subspec 'jsc' do |ssp|
-      ssp.dependency 'PrimJS/napi/env'
-      ssp.dependency 'PrimJS/log'
-      ssp.dependency 'PrimJS/quickjs'
-      ssp.frameworks = 'JavaScriptCore'
+      ssp.dependency     'PrimJS/napi/env'
+      ssp.dependency     'PrimJS/log'
+      ssp.dependency     'PrimJS/quickjs'
+      ssp.frameworks     = 'JavaScriptCore'
+      ssp.preserve_paths = 'PrimJS/Headers/src/napi/jsc/*.h'
     end
 
     sp.subspec 'adapter' do |ssp|
-      ssp.dependency 'PrimJS/napi/core'
-      ssp.dependency 'PrimJS/napi/env'
+      ssp.dependency     'PrimJS/napi/core'
+      ssp.dependency     'PrimJS/napi/env'
+      ssp.preserve_paths = 'PrimJS/Headers/src/napi/adapter/*.h'
     end
   end
 end
