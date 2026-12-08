@@ -18,6 +18,11 @@ on:
         required: false
         default: true
         type: boolean
+      runner:
+        description: 'GitHub Actions macOS runner label (e.g. macos-latest, macos-26, macos-15)'
+        required: false
+        default: 'macos-latest'
+        type: string
 
 permissions:
   contents: write
@@ -25,7 +30,7 @@ permissions:
 jobs:
   ios-primjs-xcframework:
     name: Build PrimJS iOS XCFramework (${{ inputs.version || '4.5.0-volta-4.5-m6-es2022' }})
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
     timeout-minutes: 45
     steps:
       - name: Checkout suisanka/primjs
