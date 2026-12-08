@@ -494,7 +494,8 @@ static void run_mode(const char* label, uint32_t mode) {
     std::fprintf(stderr, "[%s] Unexpected result: %s\n", label, str ? str : "<null>");
     std::exit(1);
   }
-  std::printf("[%s] Verified %s (GCMode=%d)\n", label, str, LEPUS_IsGCMode(ctx));
+  std::fprintf(stdout, "[%s] Verified %s (GCMode=%d)\n", label, str,
+               LEPUS_IsGCMode(ctx) ? 1 : 0);
   if (!LEPUS_IsGCMode(ctx)) {
     LEPUS_FreeCString(ctx, str);
     LEPUS_FreeValue(ctx, val);
