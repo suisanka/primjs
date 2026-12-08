@@ -15948,11 +15948,55 @@ exception:
   return LEPUS_EXCEPTION;
 }
 
+// Whether `s` starts with the ASCII string `prefix`.
+static BOOL string_starts_with(const JSString *s, const char *prefix) {
+  int len = strlen(prefix);
+  if (s->len < len) return FALSE;
+  for (int i = 0; i < len; i++) {
+    if (string_get(s, i) != prefix[i]) return FALSE;
+  }
+  return TRUE;
+}
+
+// Whether the characters of `s` from `start` to `end` form an IdentifierName.
+static BOOL is_identifier_name(const JSString *s, int start, int end) {
+  if (start >= end || !lre_js_is_ident_first(string_getc(s, &start)))
+    return FALSE;
+  while (start < end) {
+    if (!lre_js_is_ident_next(string_getc(s, &start))) return FALSE;
+  }
+  return TRUE;
+}
+
+// Whether toString can print a function name as it is after 'function'.
+// NativeFunction takes an optional "get " or "set ", then a PropertyName. This
+// accepts an IdentifierName or a computed key such as [Symbol.iterator], and
+// toString leaves any other name out.
+static BOOL is_native_function_name(const JSString *name) {
+  int start = 0, end = name->len;
+
+  if (string_starts_with(name, "get ") || string_starts_with(name, "set "))
+    start = 4;
+  if (end - start >= 2 && string_get(name, start) == '[' &&
+      string_get(name, end - 1) == ']') {
+    // A computed key: IdentifierNames joined by dots, such as Symbol.iterator.
+    start++;
+    end--;
+    for (int i = start; i < end; i++) {
+      if (string_get(name, i) == '.') {
+        if (!is_identifier_name(name, start, i)) return FALSE;
+        start = i + 1;
+      }
+    }
+  }
+  return is_identifier_name(name, start, end);
+}
+
 QJS_HIDE
 LEPUSValue js_function_toString_GC(LEPUSContext *ctx, LEPUSValueConst this_val,
                                    int argc, LEPUSValueConst *argv) {
   LEPUSObject *p;
-  JSFunctionKindEnum func_kind = JS_FUNC_NORMAL;
+  LEPUSValue name;
 
   if (check_function(ctx, this_val)) return LEPUS_EXCEPTION;
 
@@ -15962,34 +16006,16 @@ LEPUSValue js_function_toString_GC(LEPUSContext *ctx, LEPUSValueConst this_val,
     if (b->has_debug && b->debug.source) {
       return JS_NewStringLen_GC(ctx, b->debug.source, b->debug.source_len);
     }
-    func_kind = static_cast<JSFunctionKindEnum>(b->func_kind);
   }
-  {
-    LEPUSValue name;
-    const char *pref, *suff;
-
-    switch (func_kind) {
-      default:
-      case JS_FUNC_NORMAL:
-        pref = "function ";
-        break;
-      case JS_FUNC_GENERATOR:
-        pref = "function *";
-        break;
-      case JS_FUNC_ASYNC:
-        pref = "async function ";
-        break;
-      case JS_FUNC_ASYNC_GENERATOR:
-        pref = "async function *";
-        break;
-    }
-    suff = "() {\n    [native code]\n}";
-    name = JS_GetPropertyInternal_GC(ctx, this_val, JS_ATOM_name, this_val, 0);
-    if (LEPUS_IsUndefined(name))
-      name = JS_AtomToString_GC(ctx, JS_ATOM_empty_string);
-    HandleScope func_scope(ctx, &name, HANDLE_TYPE_LEPUS_VALUE);
-    return JS_ConcatString3(ctx, pref, name, suff);
-  }
+  // Without the source text, the result must have the syntax of a
+  // NativeFunction, which has no async or generator form.
+  name = JS_GetPropertyInternal_GC(ctx, this_val, JS_ATOM_name, this_val, 0);
+  if (LEPUS_IsException(name)) return name;
+  if (!LEPUS_VALUE_IS_STRING(name) ||
+      !is_native_function_name(LEPUS_VALUE_GET_STRING(name)))
+    name = JS_AtomToString_GC(ctx, JS_ATOM_empty_string);
+  HandleScope func_scope(ctx, &name, HANDLE_TYPE_LEPUS_VALUE);
+  return JS_ConcatString3(ctx, "function ", name, "() {\n    [native code]\n}");
 }
 
 static LEPUSValue js_function_hasInstance(LEPUSContext *ctx,
@@ -26310,7 +26336,7 @@ static LEPUSValue set_date_field(LEPUSContext *ctx, LEPUSValueConst this_val,
                                  int argc, LEPUSValueConst *argv, int magic) {
   // _field(obj, first_field, end_field, args, is_local)
   double fields[9];
-  int res, first_field, end_field, is_local, i, n;
+  int res, first_field, end_field, is_local, i, n, res1;
   double d, a;
 
   d = LEPUS_FLOAT64_NAN;
@@ -26320,17 +26346,21 @@ static LEPUSValue set_date_field(LEPUSContext *ctx, LEPUSValueConst this_val,
 
   res = get_date_fields(ctx, this_val, fields, is_local, first_field == 0);
   if (res < 0) return LEPUS_EXCEPTION;
+  res1 = res;
+
+  // Argument coercion is observable and must be done unconditionally.
+  n = min_int(argc, end_field - first_field);
+  for (i = 0; i < n; i++) {
+    if (JS_ToFloat64_GC(ctx, &a, argv[i])) return LEPUS_EXCEPTION;
+    if (!isfinite(a)) res = FALSE;
+    fields[first_field + i] = trunc(a);
+  }
+
+  if (!res1) return LEPUS_NAN; /* thisTimeValue is NaN */
+
   if (res && argc > 0) {
-    n = end_field - first_field;
-    if (argc < n) n = argc;
-    for (i = 0; i < n; i++) {
-      if (JS_ToFloat64_GC(ctx, &a, argv[i])) return LEPUS_EXCEPTION;
-      if (!isfinite(a)) goto done;
-      fields[first_field + i] = trunc(a);
-    }
     d = set_date_fields(fields, is_local);
   }
-done:
   return JS_SetThisTimeValue(ctx, this_val, d);
 }
 
@@ -26534,210 +26564,14 @@ static LEPUSValue js_Date_UTC(LEPUSContext *ctx, LEPUSValueConst this_val,
   return LEPUS_NewFloat64(ctx, set_date_fields(fields, 0));
 }
 
-static void string_skip_spaces(JSString *sp, int *pp) {
-  while (*pp < sp->len && string_get(sp, *pp) == ' ') *pp += 1;
-}
-
-static void string_skip_non_spaces(JSString *sp, int *pp) {
-  while (*pp < sp->len && string_get(sp, *pp) != ' ') *pp += 1;
-}
-
-/* parse a numeric field */
-static int string_get_field(JSString *sp, int *pp, int64_t *pval) {
-  int64_t v = 0;
-  int c, p = *pp;
-
-  /* skip non digits, should only skip spaces? */
-  while (p < sp->len) {
-    c = string_get(sp, p);
-    if (c >= '0' && c <= '9') break;
-    p++;
-  }
-  if (p >= sp->len) return -1;
-  while (p < sp->len) {
-    c = string_get(sp, p);
-    if (!(c >= '0' && c <= '9')) break;
-    v = v * 10 + c - '0';
-    p++;
-  }
-  *pval = v;
-  *pp = p;
-  return 0;
-}
-
-/* parse a fixed width numeric field */
-static int string_get_digits(JSString *sp, int *pp, int n, int64_t *pval) {
-  int64_t v = 0;
-  int i, c, p = *pp;
-
-  for (i = 0; i < n; i++) {
-    if (p >= sp->len) return -1;
-    c = string_get(sp, p);
-    if (!(c >= '0' && c <= '9')) return -1;
-    v = v * 10 + c - '0';
-    p++;
-  }
-  *pval = v;
-  *pp = p;
-  return 0;
-}
-
-/* parse a signed numeric field */
-static int string_get_signed_field(JSString *sp, int *pp, int64_t *pval) {
-  int sgn, res;
-
-  if (*pp >= sp->len) return -1;
-
-  sgn = string_get(sp, *pp);
-  if (sgn == '-' || sgn == '+') *pp += 1;
-
-  res = string_get_field(sp, pp, pval);
-  if (res == 0 && sgn == '-') *pval = -*pval;
-  return res;
-}
-
-static int find_abbrev(JSString *sp, int p, const char *list, int count) {
-  int n, i;
-
-  if (p + 3 <= sp->len) {
-    for (n = 0; n < count; n++) {
-      for (i = 0; i < 3; i++) {
-        if (string_get(sp, p + i) != month_names[n * 3 + i]) goto next;
-      }
-      return n;
-    next:;
-    }
-  }
-  return -1;
-}
-
-static int string_get_month(JSString *sp, int *pp, int64_t *pval) {
-  int n;
-
-  string_skip_spaces(sp, pp);
-  n = find_abbrev(sp, *pp, month_names, 12);
-  if (n < 0) return -1;
-
-  *pval = n;
-  *pp += 3;
-  return 0;
-}
-
 static LEPUSValue js_Date_parse(LEPUSContext *ctx, LEPUSValueConst this_val,
                                 int argc, LEPUSValueConst *argv) {
   // parse(s)
-  LEPUSValue s, rv;
-  int64_t fields[] = {0, 1, 1, 0, 0, 0, 0};
-  double fields1[7];
-  int64_t tz, hh, mm;
-  double d;
-  int p, i, c, sgn;
-  JSString *sp;
-  BOOL is_local = FALSE;  //  date-time forms are interpreted as a local time
-
-  rv = LEPUS_NAN;
-  HandleScope func_scope(ctx, &rv, HANDLE_TYPE_LEPUS_VALUE);
-  int dst_mode = 0;
-
-  s = JS_ToString_GC(ctx, argv[0]);
+  LEPUSValue s = JS_ToString_GC(ctx, argv[0]);
   if (LEPUS_IsException(s)) return LEPUS_EXCEPTION;
-  func_scope.PushHandle(&s, HANDLE_TYPE_LEPUS_VALUE);
 
-  sp = LEPUS_VALUE_GET_STRING(s);
-  p = 0;
-  if (p < sp->len &&
-      (((c = string_get(sp, p)) >= '0' && c <= '9') || c == '+' || c == '-')) {
-    /* ISO format */
-    /* year field can be negative */
-    /* XXX: could be stricter */
-    if (string_get_signed_field(sp, &p, &fields[0])) goto done;
-
-    for (i = 1; i < 6; i++) {
-      if (string_get_field(sp, &p, &fields[i])) break;
-    }
-    is_local = (i > 3);  // more than 3 fields -> date-time form
-    if (i == 6 && p < sp->len && string_get(sp, p) == '.') {
-      /* parse milliseconds as a fractional part, round to nearest */
-      /* XXX: the spec does not indicate which rounding should be used */
-      int mul = 1000, ms = 0;
-      while (++p < sp->len) {
-        int c = string_get(sp, p);
-        if (!(c >= '0' && c <= '9')) break;
-        if (mul == 1 && c >= '5') ms += 1;
-        ms += (c - '0') * (mul /= 10);
-      }
-      fields[6] = ms;
-    }
-    fields[1] -= 1;
-
-    /* parse the time zone offset if present: [+-]HH:mm */
-    tz = 0;
-    if (p < sp->len &&
-        ((sgn = string_get(sp, p)) == '+' || sgn == '-' || sgn == 'Z')) {
-      if (sgn != 'Z') {
-        if (string_get_field(sp, &p, &hh)) goto done;
-        if (string_get_field(sp, &p, &mm)) goto done;
-        tz = hh * 60 + mm;
-        if (sgn == '-') tz = -tz;
-      }
-      is_local = FALSE;  // UTC offset representation, use offset
-    }
-  } else {
-    /* toString or toUTCString format */
-    /* skip the day of the week */
-    string_skip_non_spaces(sp, &p);
-    string_skip_spaces(sp, &p);
-    if (p >= sp->len) goto done;
-    c = string_get(sp, p);
-    if (c >= '0' && c <= '9') {
-      /* day of month first */
-      if (string_get_field(sp, &p, &fields[2])) goto done;
-      if (string_get_month(sp, &p, &fields[1])) goto done;
-    } else {
-      /* month first */
-      if (string_get_month(sp, &p, &fields[1])) goto done;
-      if (string_get_field(sp, &p, &fields[2])) goto done;
-    }
-    string_skip_spaces(sp, &p);
-    if (string_get_signed_field(sp, &p, &fields[0])) goto done;
-
-    /* hour, min, seconds */
-    for (i = 0; i < 3; i++) {
-      if (string_get_field(sp, &p, &fields[3 + i])) goto done;
-    }
-    // XXX: parse optional milliseconds?
-
-    /* parse the time zone offset if present: [+-]HHmm */
-    tz = 0;
-    for (tz = 0; p < sp->len; p++) {
-      sgn = string_get(sp, p);
-      if (sgn == '+' || sgn == '-') {
-        p++;
-        if (string_get_digits(sp, &p, 2, &hh)) goto done;
-        if (string_get_digits(sp, &p, 2, &mm)) goto done;
-        tz = hh * 60 + mm;
-        if (sgn == '-') tz = -tz;
-        break;
-      }
-    }
-  }
-  for (i = 0; i < 7; i++) fields1[i] = fields[i];
-  if (is_local) {
-    struct tm info {};
-    info.tm_year = fields[0] - 1900;
-    info.tm_mon = fields[1];
-    info.tm_mday = fields[2];
-    info.tm_hour = fields[3];
-    info.tm_min = 0;
-    info.tm_isdst = 1;
-    mktime(&info);
-    dst_mode = info.tm_isdst == 1 ? 1 : 2;  // 1: dst, 2: no dst
-  }
-  d = set_date_fields(fields1, is_local, dst_mode) - tz * 60000;
-  rv = __JS_NewFloat64(ctx, d);
-
-done:
-  return rv;
+  double d = js_date_parse_string(LEPUS_VALUE_GET_STRING(s));
+  return isnan(d) ? LEPUS_NAN : __JS_NewFloat64(ctx, d);
 }
 
 static LEPUSValue js_Date_now(LEPUSContext *ctx, LEPUSValueConst this_val,
