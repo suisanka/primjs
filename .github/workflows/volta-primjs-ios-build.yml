@@ -1,0 +1,206 @@
+name: Volta PrimJS iOS XCFramework Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'GitHub Release tag (defaults to volta-4.5-m6-es2022)'
+        required: false
+        default: 'volta-4.5-m6-es2022'
+        type: string
+      version:
+        description: 'CocoaPods PrimJS version (defaults to 4.5.0-volta-4.5-m6-es2022)'
+        required: false
+        default: '4.5.0-volta-4.5-m6-es2022'
+        type: string
+      publish_release:
+        description: 'Upload primjs-ios-pods-<release_tag>.zip to GitHub Release (preserving existing Android assets)'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  ios-primjs-xcframework:
+    name: Build PrimJS iOS XCFramework (${{ inputs.version || '4.5.0-volta-4.5-m6-es2022' }})
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout suisanka/primjs
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          release_tag="${{ inputs.release_tag }}"
+          if [ -z "$release_tag" ]; then
+            release_tag="volta-4.5-m6-es2022"
+          fi
+          pod_version="${{ inputs.version }}"
+          if [ -z "$pod_version" ]; then
+            pod_version="4.5.0-${release_tag}"
+          fi
+          zip_name="primjs-ios-pods-${release_tag}.zip"
+          echo "release_tag=${release_tag}" >> "$GITHUB_OUTPUT"
+          echo "pod_version=${pod_version}" >> "$GITHUB_OUTPUT"
+          echo "zip_name=${zip_name}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release_tag=${release_tag}, pod_version=${pod_version}, zip_name=${zip_name}"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk iphonesimulator --show-sdk-version
+
+      - name: Build, verify ES2022, and package PrimJS iOS XCFramework
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/ios_tools/build_volta_ios_xcframework.py \
+            --version "${{ steps.meta.outputs.pod_version }}" \
+            --release-tag "${{ steps.meta.outputs.release_tag }}" \
+            --repo "${{ github.repository }}" \
+            --output-dir dist-ios
+
+      - name: Verify flat-root zip and CocoaPods local :path install
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP_PATH="$GITHUB_WORKSPACE/dist-ios/${{ steps.meta.outputs.zip_name }}"
+          ls -lh "$ZIP_PATH"
+
+          # Ensure flat-root layout (PrimJS.podspec at root, no leading ./)
+          unzip -Z1 "$ZIP_PATH" | grep -qx "PrimJS.podspec"
+          unzip -Z1 "$ZIP_PATH" | grep -qx "PrimJS/Frameworks/PrimJS.xcframework/Info.plist"
+          if unzip -Z1 "$ZIP_PATH" | grep -q '^\./'; then
+            echo "ERROR: Zip entries must not start with ./"
+            exit 1
+          fi
+
+          # Extract into clean temp dir and run real CocoaPods `pod install`
+          SMOKE_DIR="$(mktemp -d /tmp/primjs-pod-smoke.XXXXXX)"
+          PODS_DIR="$SMOKE_DIR/ios-pods"
+          APP_DIR="$SMOKE_DIR/app"
+          mkdir -p "$PODS_DIR" "$APP_DIR"
+          unzip -q "$ZIP_PATH" -d "$PODS_DIR"
+
+          # Create minimal self-contained Xcode project (zero Ruby GEM_HOME coupling)
+          pod --version
+          mkdir -p "$APP_DIR/PrimJSSmokeApp.xcodeproj"
+          cat > "$APP_DIR/PrimJSSmokeApp.xcodeproj/project.pbxproj" <<'PBX'
+          // !$*UTF8*$!
+          {
+            archiveVersion = 1;
+            classes = {};
+            objectVersion = 56;
+            objects = {
+              AA0000000000000000000001 = { isa = PBXGroup; children = (); sourceTree = "<group>"; };
+              AA0000000000000000000002 = {
+                isa = PBXProject;
+                buildConfigurationList = AA0000000000000000000005;
+                compatibilityVersion = "Xcode 14.0";
+                developmentRegion = en;
+                hasScannedForEncodings = 0;
+                knownRegions = (en);
+                mainGroup = AA0000000000000000000001;
+                projectDirPath = "";
+                projectRoot = "";
+                targets = (AA0000000000000000000003);
+              };
+              AA0000000000000000000003 = {
+                isa = PBXNativeTarget;
+                buildConfigurationList = AA0000000000000000000006;
+                buildPhases = ();
+                buildRules = ();
+                dependencies = ();
+                name = PrimJSSmokeApp;
+                productName = PrimJSSmokeApp;
+                productType = "com.apple.product-type.application";
+              };
+              AA0000000000000000000004 = {
+                isa = XCBuildConfiguration;
+                buildSettings = { IPHONEOS_DEPLOYMENT_TARGET = 17.0; SDKROOT = iphoneos; };
+                name = Release;
+              };
+              AA0000000000000000000005 = {
+                isa = XCConfigurationList;
+                buildConfigurations = (AA0000000000000000000004);
+                defaultConfigurationIsVisible = 0;
+                defaultConfigurationName = Release;
+              };
+              AA0000000000000000000007 = {
+                isa = XCBuildConfiguration;
+                buildSettings = {
+                  IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+                  PRODUCT_BUNDLE_IDENTIFIER = dev.buildvolta.primjs.smoke;
+                  PRODUCT_NAME = "$(TARGET_NAME)";
+                  SDKROOT = iphoneos;
+                };
+                name = Release;
+              };
+              AA0000000000000000000006 = {
+                isa = XCConfigurationList;
+                buildConfigurations = (AA0000000000000000000007);
+                defaultConfigurationIsVisible = 0;
+                defaultConfigurationName = Release;
+              };
+            };
+            rootObject = AA0000000000000000000002;
+          }
+          PBX
+
+          cat > "$APP_DIR/Podfile" <<EOF
+          platform :ios, '17.0'
+          use_frameworks! :linkage => :static
+
+          target 'PrimJSSmokeApp' do
+            pod 'PrimJS', :path => '${PODS_DIR}'
+            pod 'PrimJS/quickjs', :path => '${PODS_DIR}'
+            pod 'PrimJS/quickjs_heapprofiler', :path => '${PODS_DIR}'
+            pod 'PrimJS/napi/env', :path => '${PODS_DIR}'
+            pod 'PrimJS/napi/quickjs', :path => '${PODS_DIR}'
+            pod 'PrimJS/napi/jsc', :path => '${PODS_DIR}'
+          end
+          EOF
+
+          (cd "$APP_DIR" && pod install --no-repo-update)
+          grep -q "PrimJS (${{ steps.meta.outputs.pod_version }})" "$APP_DIR/Podfile.lock"
+          grep -q "PrimJS/napi/quickjs (${{ steps.meta.outputs.pod_version }})" "$APP_DIR/Podfile.lock"
+          grep -q "PrimJS/napi/jsc (${{ steps.meta.outputs.pod_version }})" "$APP_DIR/Podfile.lock"
+          echo "=== Podfile.lock ==="
+          cat "$APP_DIR/Podfile.lock"
+          rm -rf "$SMOKE_DIR"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: volta-primjs-ios-${{ steps.meta.outputs.release_tag }}
+          path: |
+            dist-ios/${{ steps.meta.outputs.zip_name }}
+            dist-ios/primjs-ios-build-manifest.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload iOS pods archive to GitHub Release (preserving existing Android assets)
+        if: ${{ inputs.publish_release }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          RELEASE_TAG="${{ steps.meta.outputs.release_tag }}"
+          ZIP_PATH="$GITHUB_WORKSPACE/dist-ios/${{ steps.meta.outputs.zip_name }}"
+          MANIFEST_PATH="$GITHUB_WORKSPACE/dist-ios/primjs-ios-build-manifest.json"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$ZIP_PATH" "$MANIFEST_PATH" --clobber
+          else
+            gh release create "$RELEASE_TAG" "$ZIP_PATH" "$MANIFEST_PATH" \
+              --target "$GITHUB_SHA" \
+              --title "PrimJS Volta ${RELEASE_TAG}" \
+              --notes "Volta custom PrimJS release (${RELEASE_TAG})."
+          fi
+          gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name'
