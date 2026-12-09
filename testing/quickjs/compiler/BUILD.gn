@@ -40,12 +40,14 @@ unittest_set("quickjs_testset") {
   public_deps = [ "../../../src:quickjs_lib" ]
 
   sources = [
+    "test_allocation_failure_sweep.cc",
     "test_array_find_last.cc",
     "test_common.cc",
     "test_coverage.cc",
     "test_coverage_perf.cc",
     "test_cpool_dedup.cc",
     "test_finalization_registry.cc",
+    "test_lepus_ref.cc",
     "test_object_has_own.cc",
     "test_parse_program.cc",
     "test_parser_lookahead.cc",

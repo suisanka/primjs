@@ -5989,7 +5989,6 @@ TEST(StackOverflowQjsTest, DeepRecursionThrowsOnSmallThreadStack) {
   EXPECT_GT(depth, 0);
 }
 
-
 TEST_F(CommonQjsTest, RopeTraversalStackGrowth) {
   JSSeparableString nodes[130];
   for (uint32_t depth : {0, 1, 8, 9, 64}) {
@@ -6009,6 +6008,96 @@ TEST_F(CommonQjsTest, RopeTraversalStackGrowth) {
       EXPECT_TRUE(stack.Empty());
     }
   }
+}
+
+// On a 1MB thread, like the JS thread of a host app, deeply nested input ends
+// in a caught stack overflow.
+TEST(StackOverflowQjsTest, DeepNestingOnOneMegabyteThread) {
+  constexpr size_t kStackSize = 1024 * 1024;
+  auto run = [](void* result) -> void* {
+    LEPUSRuntime* rt = LEPUS_NewRuntime();
+    LEPUSContext* ctx = LEPUS_NewContext(rt);
+    const char* src = R"(
+      const N = 100000;
+      const errors = [];
+      function check(f) {
+        try { f(); } catch (e) {
+          if (e.message !== 'stack overflow') throw e;
+          errors.push(e.name);
+        }
+      }
+      check(() => JSON.parse('['.repeat(N) + ']'.repeat(N)));
+      check(() => JSON.parse('{"a":'.repeat(N) + '1' + '}'.repeat(N)));
+      let nested = [1];
+      for (let i = 0; i < N; i++) nested = [nested];
+      check(() => nested.flat(Infinity));
+      check(() => JSON.stringify(nested));
+      // Unlink one level at a time: reference counting frees a long chain
+      // dropped at once recursively.
+      while (nested) { const next = nested[0]; nested[0] = null; nested = next; }
+      errors.join();
+    )";
+    LEPUSValue ret = LEPUS_Eval(ctx, src, strlen(src), "test", 0);
+    std::string* out = static_cast<std::string*>(result);
+    if (LEPUS_IsException(ret)) {
+      *out = js_get_exception_string(ctx);
+    } else {
+      const char* str = LEPUS_ToCString(ctx, ret);
+      *out = str ? str : "";
+      if (!ctx->gc_enable) LEPUS_FreeCString(ctx, str);
+    }
+    if (!ctx->gc_enable) LEPUS_FreeValue(ctx, ret);
+    LEPUS_FreeContext(ctx);
+    LEPUS_FreeRuntime(rt);
+    return nullptr;
+  };
+  pthread_attr_t attr;
+  ASSERT_EQ(pthread_attr_init(&attr), 0);
+  EXPECT_EQ(pthread_attr_setstacksize(&attr, kStackSize), 0);
+  std::string result;
+  pthread_t thread;
+  int created = pthread_create(&thread, &attr, run, &result);
+  pthread_attr_destroy(&attr);
+  ASSERT_EQ(created, 0);
+  ASSERT_EQ(pthread_join(thread, nullptr), 0);
+  EXPECT_EQ(result, "SyntaxError,SyntaxError,InternalError,InternalError");
+}
+
+// The names bound by a binding pattern in `export const`, `export let` and
+// `export var` are exported.
+static LEPUSModuleDef* LoadDestructuringExportModule(LEPUSContext* ctx,
+                                                     const char* module_name,
+                                                     void* opaque) {
+  static const char kSource[] = R"(
+    export const [a, , b = 2, ...rest] = [1, 0, undefined, 3, 4];
+    export let { c, d: { e }, ...others } = { c: 5, d: { e: 6 }, f: 7 };
+    export var [{ g }, [h]] = [{ g: 8 }, [9]];
+  )";
+  LEPUSValue func_val =
+      LEPUS_Eval(ctx, kSource, strlen(kSource), module_name,
+                 LEPUS_EVAL_TYPE_MODULE | LEPUS_EVAL_FLAG_COMPILE_ONLY);
+  if (LEPUS_IsException(func_val)) return nullptr;
+  auto* m = static_cast<LEPUSModuleDef*>(LEPUS_VALUE_GET_PTR(func_val));
+  if (!ctx->gc_enable) LEPUS_FreeValue(ctx, func_val);
+  return m;
+}
+
+TEST_F(CommonQjsTest, ExportDestructuringBindings) {
+  LEPUS_SetModuleLoaderFunc(rt_, nullptr, LoadDestructuringExportModule,
+                            nullptr);
+  const char* source = R"(
+    import * as ns from "lib.mjs";
+    globalThis.exportedNames = Object.keys(ns).join();
+    globalThis.exportedValues = Object.keys(ns).map(k => ns[k]).join();
+  )";
+  LEPUSValue ret = LEPUS_Eval(ctx_, source, strlen(source), "main.mjs",
+                              LEPUS_EVAL_TYPE_MODULE);
+  ASSERT_FALSE(LEPUS_IsException(ret)) << js_get_exception_string(ctx_);
+  if (!ctx_->gc_enable) LEPUS_FreeValue(ctx_, ret);
+  EvalOrFail(ctx_, R"(
+    Assert(exportedNames === "a,b,c,e,g,h,others,rest");
+    Assert(exportedValues === "1,2,5,6,8,9,[object Object],3,4");
+  )");
 }
 
 }  // namespace common_qjs_test
