@@ -220,6 +220,7 @@ int main(int argc, char **argv) {
   int32_t current_slot = LEPUS_MEMORY_CATEGORY_COMMON;
   bool memory_slots = false, runtime_info = false;
   uint32_t runtime_mode = 0;
+  size_t max_stack_size = 0;
   const char *filename;
   if (argc == 1) {
     printf("Input the test file name\n");
@@ -238,6 +239,23 @@ int main(int argc, char **argv) {
       runtime_mode |= LEPUS_RUNTIME_ENABLE_ALLOCATION_TRACKING;
     } else if (!strcmp(argv[i], "--runtime-info")) {
       runtime_info = true;
+    } else if (!strncmp(argv[i], "--max-stack-size=", 17)) {
+      char *end = nullptr;
+      unsigned long long parsed = strtoull(argv[i] + 17, &end, 10);
+      if (!argv[i][17] || (end && *end != '\0')) {
+        fprintf(stderr, "qjs: invalid --max-stack-size value: %s\n",
+                argv[i] + 17);
+        return 2;
+      }
+      max_stack_size = static_cast<size_t>(parsed);
+    } else if (!strcmp(argv[i], "--max-stack-size") && i + 1 < argc - 1) {
+      char *end = nullptr;
+      unsigned long long parsed = strtoull(argv[++i], &end, 10);
+      if (!argv[i][0] || (end && *end != '\0')) {
+        fprintf(stderr, "qjs: invalid --max-stack-size value: %s\n", argv[i]);
+        return 2;
+      }
+      max_stack_size = static_cast<size_t>(parsed);
     } else {
       fprintf(stderr, "qjs: unknown option: %s\n", argv[i]);
       return 2;
@@ -260,6 +278,9 @@ int main(int argc, char **argv) {
   if (!ctx) {
     fprintf(stderr, "qjs: cannot allocate JS context\n");
     exit(2);
+  }
+  if (max_stack_size > 0) {
+    LEPUS_SetMaxStackSize(ctx, max_stack_size);
   }
   lepus_std_add_helpers(ctx, 0, NULL);
 

@@ -47,6 +47,21 @@ on:
         required: false
         default: true
         type: boolean
+      build_android:
+        description: 'Build PrimJS Android Release AARs'
+        required: false
+        default: true
+        type: boolean
+      build_cli:
+        description: 'Build standalone host PrimJS CLI binaries (primjs-cli-linux-x64 and primjs-cli-macos-arm64)'
+        required: false
+        default: true
+        type: boolean
+      macos_runner:
+        description: 'GitHub Actions macOS runner label for primjs-cli-macos-arm64'
+        required: false
+        default: 'macos-15-intel'
+        type: string
 
 permissions:
   contents: write
@@ -57,8 +72,11 @@ env:
 jobs:
   android-primjs-aar:
     name: Build PrimJS Android Release AARs (${{ inputs.abi_list }}, pgo=${{ inputs.pgo_mode }})
+    if: ${{ inputs.build_android }}
     runs-on: ubuntu-22.04
     timeout-minutes: 60
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
     steps:
       - name: Checkout suisanka/primjs
         uses: actions/checkout@v4
@@ -580,3 +598,156 @@ jobs:
           gn gen out/HostGC --args='enable_unittests=true use_lepusng=true enable_compatible_mm=true enable_quickjs_debugger=true use_rtti=true is_debug=false target_os="linux"'
           ninja -C out/HostGC quickjs_unittest
           ./out/HostGC/quickjs_unittest --gtest_brief=1
+
+  host-cli-linux-x64:
+    name: Build Host PrimJS CLI (linux-x64)
+    if: ${{ inputs.build_cli }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout suisanka/primjs
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Cache Habitat dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.habitat_cache/habitat
+            ~/.habitat_cache/git
+            ~/.habitat_cache/objects
+          key: ${{ runner.os }}-${{ runner.arch }}-primjs-habitat-v1-${{ hashFiles('.habitat', 'DEPS', 'tools/hab') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-primjs-habitat-v1-
+
+      - name: Sync Habitat dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash tools/hab sync . -f
+
+      - name: Build, verify, and package primjs-cli-linux-x64
+        shell: bash
+        run: |
+          set -eo pipefail
+          source tools/envsetup.sh
+          set -u
+          gn gen out/HostCLI --args='enable_unittests=true use_lepusng=true enable_compatible_mm=false enable_quickjs_debugger=false use_rtti=true is_debug=false target_os="linux"'
+          ninja -C out/HostCLI qjs
+          mkdir -p "$GITHUB_WORKSPACE/dist-cli"
+          CLI_OUT="$GITHUB_WORKSPACE/dist-cli/primjs-cli-linux-x64"
+          cp out/HostCLI/qjs "$CLI_OUT"
+          strip "$CLI_OUT" || true
+          chmod +x "$CLI_OUT"
+          file "$CLI_OUT"
+          python3 -c 'import pathlib, sys; data = pathlib.Path(sys.argv[1]).read_bytes(); assert b"replaceAll must be called with a global RegExp" in data' "$CLI_OUT"
+
+          SMOKE_JS="$(mktemp /tmp/primjs-linux-smoke.XXXXXX.js)"
+          cat > "$SMOKE_JS" <<'EOF'
+          const checks = [
+            Object.hasOwn({ a: 1 }, "a") === true,
+            [10, 20, 30].at(-1) === 30,
+            "volta".at(-1) === "a",
+            new Int32Array([5, 6, 7]).at(-2) === 6,
+            "a-b-a".replaceAll("a", "x") === "x-b-x",
+            [1, 2, 3, 4].findLast(x => x % 2 === 1) === 3,
+            [1, 2, 3, 4].findLastIndex(x => x % 2 === 1) === 2,
+          ];
+          if (checks.some(v => !v)) throw new Error("ES2022 check failed");
+          Promise.resolve(42).then(v => {
+            if (v !== 42) throw new Error("Promise check failed");
+            print("VOLTA_PRIMJS_CLI_OK:" + checks.length);
+          });
+          EOF
+          "$CLI_OUT" --max-stack-size=262144 "$SMOKE_JS" | grep -q "VOLTA_PRIMJS_CLI_OK:7"
+          rm -f "$SMOKE_JS"
+          ls -lh "$CLI_OUT"
+
+      - name: Upload primjs-cli-linux-x64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: primjs-cli-linux-x64
+          path: dist-cli/primjs-cli-linux-x64
+          if-no-files-found: error
+          retention-days: 30
+
+  host-cli-macos-arm64:
+    name: Build Host PrimJS CLI (macos-arm64)
+    if: ${{ inputs.build_cli }}
+    runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout suisanka/primjs
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Build, verify, and smoke-test primjs-cli-macos-arm64
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/ci/build_volta_primjs_cli.py --output dist-cli/primjs-cli-macos-arm64
+          ls -lh dist-cli/primjs-cli-macos-arm64
+
+      - name: Upload primjs-cli-macos-arm64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: primjs-cli-macos-arm64
+          path: dist-cli/primjs-cli-macos-arm64
+          if-no-files-found: error
+          retention-days: 30
+
+  publish-host-cli:
+    name: Upload Host PrimJS CLI binaries to Release
+    if: ${{ !cancelled() && inputs.build_cli && inputs.publish_release && needs.host-cli-linux-x64.result == 'success' && needs.host-cli-macos-arm64.result == 'success' && (needs.android-primjs-aar.result == 'success' || needs.android-primjs-aar.result == 'skipped') }}
+    needs: [android-primjs-aar, host-cli-linux-x64, host-cli-macos-arm64]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout suisanka/primjs
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Download host CLI artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-cli
+          merge-multiple: true
+
+      - name: Upload CLI binaries to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          RELEASE_TAG="${{ needs.android-primjs-aar.outputs.release_tag }}"
+          if [ -z "$RELEASE_TAG" ]; then
+            RAW_TAG="${{ inputs.release_tag }}"
+            if [ -z "$RAW_TAG" ]; then
+              SHORT_SHA="$(git rev-parse --short HEAD)"
+              RELEASE_TAG="volta-4.5-${SHORT_SHA}"
+            else
+              RELEASE_TAG="$RAW_TAG"
+            fi
+          fi
+          chmod +x dist-cli/primjs-cli-linux-x64 dist-cli/primjs-cli-macos-arm64
+          ls -lh dist-cli
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist-cli/primjs-cli-linux-x64 dist-cli/primjs-cli-macos-arm64 --clobber
+          else
+            gh release create "$RELEASE_TAG" dist-cli/primjs-cli-linux-x64 dist-cli/primjs-cli-macos-arm64 \
+              --target "$GITHUB_SHA" \
+              --title "PrimJS Volta ${RELEASE_TAG}" \
+              --notes "Volta custom PrimJS release (${RELEASE_TAG})."
+          fi
+          gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name'
