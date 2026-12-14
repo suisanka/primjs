@@ -1742,6 +1742,20 @@ void LEPUS_SetInterruptHandler(LEPUSRuntime *rt, LEPUSInterruptHandler *cb,
   rt->interrupt_opaque = opaque;
 }
 
+void LEPUS_TerminateExecution(LEPUSRuntime *rt) {
+  std::atomic_store_explicit(to_std_atomic32(&rt->terminate_requested), 1u,
+                             std::memory_order_relaxed);
+}
+
+void LEPUS_CancelTerminateExecution(LEPUSRuntime *rt) {
+  std::atomic_store_explicit(to_std_atomic32(&rt->terminate_requested), 0u,
+                             std::memory_order_relaxed);
+}
+
+LEPUS_BOOL LEPUS_IsExecutionTerminating(LEPUSRuntime *rt) {
+  return js_is_terminate_requested(rt);
+}
+
 void LEPUS_SetCanBlock(LEPUSRuntime *rt, BOOL can_block) {
   rt->can_block = can_block;
 }
@@ -9327,6 +9341,15 @@ LEPUSValue JS_GetPropertyValue(LEPUSContext *ctx, LEPUSValueConst this_obj,
     }
   } else {
   slow_path:
+    /* ToObject(this_obj) comes before ToPropertyKey(prop). A primitive key is
+       converted without side effects and is part of the error message. */
+    if (unlikely((LEPUS_IsNull(this_obj) || LEPUS_IsUndefined(this_obj)) &&
+                 LEPUS_VALUE_IS_OBJECT(prop) && !ctx->no_lepus_strict_mode)) {
+      LEPUS_FreeValue(ctx, prop);
+      return LEPUS_ThrowTypeError(
+          ctx, "cannot read property of %s",
+          LEPUS_IsNull(this_obj) ? "null" : "undefined");
+    }
     atom = js_value_to_atom(ctx, prop);
     LEPUS_FreeValue(ctx, prop);
     if (unlikely(atom == JS_ATOM_NULL)) return LEPUS_EXCEPTION;
@@ -11354,9 +11377,11 @@ void LEPUS_EnableIsErrorProperty(LEPUSContext *ctx, BOOL enable) {
 }
 #endif
 
-/* used to avoid catching interrupt exceptions */
+/* used to avoid catching interrupt exceptions, and any exception once
+   termination is requested */
 BOOL JS_IsUncatchableError(LEPUSContext *ctx, LEPUSValueConst val) {
   LEPUSObject *p;
+  if (js_is_terminate_requested(ctx->rt)) return TRUE;
   if (LEPUS_VALUE_IS_NOT_OBJECT(val)) return FALSE;
   p = LEPUS_VALUE_GET_OBJ(val);
   return p->class_id == JS_CLASS_ERROR && p->u.error.is_uncatchable_error;
@@ -13874,6 +13899,12 @@ QJS_STATIC __exception int js_operator_delete(LEPUSContext *ctx,
 
   op1 = sp[-2];
   op2 = sp[-1];
+  /* ToObject() comes before ToPropertyKey() and throws here */
+  if (unlikely((LEPUS_IsNull(op1) || LEPUS_IsUndefined(op1)) &&
+               LEPUS_VALUE_IS_OBJECT(op2))) {
+    LEPUS_ToObject(ctx, op1);
+    return -1;
+  }
   atom = js_value_to_atom(ctx, op2);
   if (unlikely(atom == JS_ATOM_NULL)) return -1;
   ret = LEPUS_DeleteProperty(ctx, op1, atom, LEPUS_PROP_THROW_STRICT);
@@ -15304,13 +15335,13 @@ QJS_STATIC LEPUSValue js_call_bound_function(LEPUSContext *ctx,
 QJS_STATIC no_inline __exception int __js_poll_interrupts(LEPUSContext *ctx) {
   LEPUSRuntime *rt = ctx->rt;
   ctx->interrupt_counter = JS_INTERRUPT_COUNTER_INIT;
-  if (rt->interrupt_handler) {
-    if (rt->interrupt_handler(rt, rt->interrupt_opaque)) {
-      /* XXX: should set a specific flag to avoid catching */
-      LEPUS_ThrowInternalError(ctx, "interrupted");
-      JS_SetUncatchableError(ctx, ctx->rt->current_exception, TRUE);
-      return -1;
-    }
+  if (js_is_terminate_requested(rt) ||
+      (rt->interrupt_handler &&
+       rt->interrupt_handler(rt, rt->interrupt_opaque))) {
+    /* XXX: should set a specific flag to avoid catching */
+    LEPUS_ThrowInternalError(ctx, "interrupted");
+    JS_SetUncatchableError(ctx, ctx->rt->current_exception, TRUE);
+    return -1;
   }
   return 0;
 }
@@ -16048,11 +16079,7 @@ restart:
         LEPUSValue proto;
         proto = LEPUS_DupValue(ctx, JS_GetPrototype_RC(ctx, sp[-1]));
         if (LEPUS_IsException(proto)) goto exception;
-        if (!LEPUS_IsConstructor(ctx, proto)) {
-          LEPUS_FreeValue(ctx, proto);
-          LEPUS_ThrowTypeError(ctx, "not a constructor");
-          goto exception;
-        }
+        /* the constructor call checks it, after the arguments are evaluated */
         LEPUS_FreeValue(ctx, sp[-1]);
         sp[-1] = proto;
       }
@@ -18641,7 +18668,7 @@ QJS_STATIC void js_async_generator_resume_next(LEPUSContext *ctx,
         } else {
           js_async_generator_reject(ctx, s, next->result);
         }
-        goto done;
+        break;
       case JS_ASYNC_GENERATOR_STATE_SUSPENDED_YIELD:
       case JS_ASYNC_GENERATOR_STATE_SUSPENDED_YIELD_STAR:
         value = LEPUS_DupValue(ctx, next->result);
@@ -18733,6 +18760,8 @@ QJS_STATIC LEPUSValue js_async_generator_resolve_function(
     } else {
       js_async_generator_resolve(ctx, s, arg, TRUE);
     }
+    /* AsyncGeneratorDrainQueue: serve the requests queued behind this one */
+    js_async_generator_resume_next(ctx, s);
   } else {
     /* restart function execution after await() */
     if (s->state != JS_ASYNC_GENERATOR_STATE_EXECUTING) {
@@ -19833,8 +19862,13 @@ redo:
         p += 2;
         s->token.val = TOK_AND_ASSIGN;
       } else if (p[1] == '&') {
-        p += 2;
-        s->token.val = TOK_LAND;
+        if (p[2] == '=') {
+          p += 3;
+          s->token.val = TOK_LAND_ASSIGN;
+        } else {
+          p += 2;
+          s->token.val = TOK_LAND;
+        }
       } else {
         goto def_token;
       }
@@ -19852,8 +19886,13 @@ redo:
         p += 2;
         s->token.val = TOK_OR_ASSIGN;
       } else if (p[1] == '|') {
-        p += 2;
-        s->token.val = TOK_LOR;
+        if (p[2] == '=') {
+          p += 3;
+          s->token.val = TOK_LOR_ASSIGN;
+        } else {
+          p += 2;
+          s->token.val = TOK_LOR;
+        }
       } else {
         goto def_token;
       }
@@ -20816,8 +20855,6 @@ QJS_STATIC int seal_template_obj(LEPUSContext *ctx, LEPUSValueConst obj) {
 #define PF_IN_ACCEPTED (1 << 0)
 /* allow function calls parsing in js_parse_postfix_expr() */
 #define PF_POSTFIX_CALL (1 << 1)
-/* allow arrow functions parsing in js_parse_postfix_expr() */
-#define PF_ARROW_FUNC (1 << 2)
 /* allow the exponentiation operator in js_parse_unary() */
 #define PF_POW_ALLOWED (1 << 3)
 /* forbid the exponentiation operator in js_parse_unary() */
@@ -21487,7 +21524,8 @@ int find_private_class_field(LEPUSContext *ctx, JSFunctionDef *fd, JSAtom name,
 
 /* add field in the current scope */
 QJS_STATIC int add_private_class_field(JSParseState *s, JSFunctionDef *fd,
-                                       JSAtom name, JSVarKindEnum var_kind) {
+                                       JSAtom name, JSVarKindEnum var_kind,
+                                       BOOL is_static) {
   LEPUSContext *ctx = s->ctx;
   JSVarDef *vd;
   int idx;
@@ -21497,6 +21535,7 @@ QJS_STATIC int add_private_class_field(JSParseState *s, JSFunctionDef *fd,
   vd = &fd->vars[idx];
   vd->is_lexical = 1;
   vd->is_const = 1;
+  vd->is_static_private = is_static;
   return idx;
 }
 
@@ -21749,14 +21788,16 @@ __exception int js_parse_class(JSParseState *s, BOOL is_class_expr,
           if (var_kind == JS_VAR_PRIVATE_FIELD ||
               var_kind == JS_VAR_PRIVATE_METHOD ||
               var_kind == JS_VAR_PRIVATE_GETTER_SETTER ||
-              var_kind == (JS_VAR_PRIVATE_GETTER + is_set)) {
+              var_kind == (JS_VAR_PRIVATE_GETTER + is_set) ||
+              fd->vars[idx].is_static_private != is_static) {
             goto private_field_already_defined;
           }
           fd->vars[idx].var_kind = JS_VAR_PRIVATE_GETTER_SETTER;
         } else {
-          if (add_private_class_field(s, fd, name,
-                                      static_cast<JSVarKindEnum>(
-                                          JS_VAR_PRIVATE_GETTER + is_set)) < 0)
+          if (add_private_class_field(
+                  s, fd, name,
+                  static_cast<JSVarKindEnum>(JS_VAR_PRIVATE_GETTER + is_set),
+                  is_static) < 0)
             goto fail;
         }
         if (add_brand(s, &class_fields[is_static]) < 0) goto fail;
@@ -21783,7 +21824,7 @@ __exception int js_parse_class(JSParseState *s, BOOL is_class_expr,
           func_scope.PushLEPUSAtom(setter_name);
           emit_atom(s, setter_name);
           ret = add_private_class_field(s, fd, setter_name,
-                                        JS_VAR_PRIVATE_SETTER);
+                                        JS_VAR_PRIVATE_SETTER, is_static);
           if (!ctx->gc_enable) LEPUS_FreeAtom(ctx, setter_name);
           if (ret < 0) goto fail;
         } else {
@@ -21815,7 +21856,8 @@ __exception int js_parse_class(JSParseState *s, BOOL is_class_expr,
         if (find_private_class_field(ctx, fd, name, fd->scope_level) >= 0) {
           goto private_field_already_defined;
         }
-        if (add_private_class_field(s, fd, name, JS_VAR_PRIVATE_FIELD) < 0)
+        if (add_private_class_field(s, fd, name, JS_VAR_PRIVATE_FIELD,
+                                    is_static) < 0)
           goto fail;
         emit_op(s, OP_private_symbol);
         emit_atom(s, name);
@@ -21919,7 +21961,8 @@ __exception int js_parse_class(JSParseState *s, BOOL is_class_expr,
           js_parse_error(s, "private class field is already defined");
           goto fail;
         }
-        if (add_private_class_field(s, fd, name, JS_VAR_PRIVATE_METHOD) < 0)
+        if (add_private_class_field(s, fd, name, JS_VAR_PRIVATE_METHOD,
+                                    is_static) < 0)
           goto fail;
         emit_op(s, OP_set_home_object);
         emit_op(s, OP_set_name);
@@ -23027,7 +23070,7 @@ typedef enum FuncCallType {
   FUNC_CALL_TEMPLATE,
 } FuncCallType;
 
-/* allowed parse_flags: PF_POSTFIX_CALL, PF_ARROW_FUNC */
+/* allowed parse_flags: PF_POSTFIX_CALL */
 QJS_STATIC __exception int js_parse_postfix_expr(JSParseState *s,
                                                  int parse_flags) {
   FuncCallType call_type;
@@ -23092,20 +23135,7 @@ QJS_STATIC __exception int js_parse_postfix_expr(JSParseState *s,
       if (next_token(s)) return -1;
     } break;
     case '(':
-      if ((parse_flags & PF_ARROW_FUNC) &&
-          !((s->experimental_lookahead & primjs::kSkipWrappedExpression) &&
-            primjs::StartsWithUnambiguousArrowWrapper(s->token.ptr,
-                                                      s->buf_end)) &&
-          !((s->experimental_lookahead & primjs::kSkipAssignmentScan) &&
-            primjs::CanSkipAssignmentLookahead(s->token.ptr, s->buf_end)) &&
-          js_parse_skip_parens_token(s, NULL, TRUE) == TOK_ARROW) {
-        if (js_parse_function_decl(s, JS_PARSE_FUNC_ARROW, JS_FUNC_NORMAL,
-                                   JS_ATOM_NULL, s->token.ptr,
-                                   s->token.line_num))
-          return -1;
-      } else {
-        if (js_parse_expr_paren(s)) return -1;
-      }
+      if (js_parse_expr_paren(s)) return -1;
       break;
     case TOK_FUNCTION:
       if (js_parse_function_decl(s, JS_PARSE_FUNC_EXPR, JS_FUNC_NORMAL,
@@ -23138,13 +23168,8 @@ QJS_STATIC __exception int js_parse_postfix_expr(JSParseState *s,
       if (s->token.u.ident.is_reserved) {
         return js_parse_error_reserved_identifier(s);
       }
-      if ((parse_flags & PF_ARROW_FUNC) && peek_token(s, TRUE) == TOK_ARROW) {
-        if (js_parse_function_decl(s, JS_PARSE_FUNC_ARROW, JS_FUNC_NORMAL,
-                                   JS_ATOM_NULL, s->token.ptr,
-                                   s->token.line_num))
-          return -1;
-      } else if (token_is_pseudo_keyword(s, JS_ATOM_async) &&
-                 peek_token(s, TRUE) != '\n') {
+      if (token_is_pseudo_keyword(s, JS_ATOM_async) &&
+          peek_token(s, TRUE) != '\n') {
         const uint8_t *source_ptr;
         int source_line_num;
 
@@ -23153,15 +23178,6 @@ QJS_STATIC __exception int js_parse_postfix_expr(JSParseState *s,
         if (next_token(s)) return -1;
         if (s->token.val == TOK_FUNCTION) {
           if (js_parse_function_decl(s, JS_PARSE_FUNC_EXPR, JS_FUNC_ASYNC,
-                                     JS_ATOM_NULL, source_ptr, source_line_num))
-            return -1;
-        } else if ((parse_flags & PF_ARROW_FUNC) &&
-                   ((s->token.val == '(' &&
-                     js_parse_skip_parens_token(s, NULL, TRUE) == TOK_ARROW) ||
-                    (s->token.val == TOK_IDENT &&
-                     !s->token.u.ident.is_reserved &&
-                     peek_token(s, TRUE) == TOK_ARROW))) {
-          if (js_parse_function_decl(s, JS_PARSE_FUNC_ARROW, JS_FUNC_ASYNC,
                                      JS_ATOM_NULL, source_ptr, source_line_num))
             return -1;
         } else {
@@ -23226,6 +23242,8 @@ QJS_STATIC __exception int js_parse_postfix_expr(JSParseState *s,
     case TOK_SUPER:
       if (next_token(s)) return -1;
       if (s->token.val == '(') {
+        /* a SuperCall cannot be the operand of 'new' */
+        if (!accept_lparen) return js_parse_error(s, "invalid use of 'super'");
         if (!s->cur_func->super_call_allowed)
           return js_parse_error(
               s, "super() is only valid in a derived class constructor");
@@ -23732,6 +23750,8 @@ QJS_STATIC __exception int js_parse_delete(JSParseState *s) {
     case OP_scope_get_private_field:
       return js_parse_error(s, "cannot delete a private class field");
     case OP_get_super_value:
+      fd->byte_code.size = fd->last_opcode_pos;
+      fd->last_opcode_pos = -1;
       emit_op(s, OP_throw_var);
       emit_atom(s, JS_ATOM_NULL);
       emit_u8(s, JS_THROW_ERROR_DELETE_SUPER);
@@ -23745,7 +23765,7 @@ QJS_STATIC __exception int js_parse_delete(JSParseState *s) {
   return 0;
 }
 
-/* allowed parse_flags: PF_ARROW_FUNC, PF_POW_ALLOWED, PF_POW_FORBIDDEN */
+/* allowed parse_flags: PF_POW_ALLOWED, PF_POW_FORBIDDEN */
 QJS_STATIC __exception int js_parse_unary(JSParseState *s, int parse_flags) {
   CallGCParserFunc(js_parse_unary_GC, s, parse_flags);
   int op;
@@ -23822,9 +23842,7 @@ QJS_STATIC __exception int js_parse_unary(JSParseState *s, int parse_flags) {
       parse_flags = 0;
       break;
     default:
-      if (js_parse_postfix_expr(
-              s, (parse_flags & PF_ARROW_FUNC) | PF_POSTFIX_CALL))
-        return -1;
+      if (js_parse_postfix_expr(s, PF_POSTFIX_CALL)) return -1;
       if (!s->got_lf && (s->token.val == TOK_DEC || s->token.val == TOK_INC)) {
         int opcode, op, scope, label;
         JSAtom name;
@@ -23941,13 +23959,13 @@ QJS_STATIC __exception int js_emit_private_in(JSParseState *s, JSAtom name) {
   return 0;
 }
 
-/* allowed parse_flags: PF_ARROW_FUNC, PF_IN_ACCEPTED */
+/* allowed parse_flags: PF_IN_ACCEPTED */
 QJS_STATIC __exception int js_parse_expr_binary(JSParseState *s, int level,
                                                 int parse_flags) {
   int op, opcode;
 
   if (level == 0) {
-    return js_parse_unary(s, (parse_flags & PF_ARROW_FUNC) | PF_POW_ALLOWED);
+    return js_parse_unary(s, PF_POW_ALLOWED);
   }
   if (level == 4 && s->token.val == TOK_PRIVATE_NAME &&
       (parse_flags & PF_IN_ACCEPTED)) {
@@ -23962,7 +23980,7 @@ QJS_STATIC __exception int js_parse_expr_binary(JSParseState *s, int level,
     func_scope.PushLEPUSAtom(atom);
     ret = -1;
     if (!next_token(s) && !js_parse_expect(s, TOK_IN) &&
-        !js_parse_expr_binary(s, level - 1, parse_flags & ~PF_ARROW_FUNC))
+        !js_parse_expr_binary(s, level - 1, parse_flags))
       ret = js_emit_private_in(s, atom);
     if (!s->ctx->gc_enable) LEPUS_FreeAtom(s->ctx, atom);
     if (ret) return -1;
@@ -24091,14 +24109,13 @@ QJS_STATIC __exception int js_parse_expr_binary(JSParseState *s, int level,
         abort();
     }
     if (next_token(s)) return -1;
-    if (js_parse_expr_binary(s, level - 1, parse_flags & ~PF_ARROW_FUNC))
-      return -1;
+    if (js_parse_expr_binary(s, level - 1, parse_flags)) return -1;
     emit_op(s, opcode);
   }
   return 0;
 }
 
-/* allowed parse_flags: PF_ARROW_FUNC, PF_IN_ACCEPTED */
+/* allowed parse_flags: PF_IN_ACCEPTED */
 QJS_STATIC __exception int js_parse_logical_and_or(JSParseState *s, int op,
                                                    int parse_flags) {
   int label1;
@@ -24120,10 +24137,9 @@ QJS_STATIC __exception int js_parse_logical_and_or(JSParseState *s, int op,
 
       coverage_slot = emit_coverage_slot(s, s->token.ptr);
       if (op == TOK_LAND) {
-        if (js_parse_expr_binary(s, 8, parse_flags & ~PF_ARROW_FUNC)) return -1;
+        if (js_parse_expr_binary(s, 8, parse_flags)) return -1;
       } else {
-        if (js_parse_logical_and_or(s, TOK_LAND, parse_flags & ~PF_ARROW_FUNC))
-          return -1;
+        if (js_parse_logical_and_or(s, TOK_LAND, parse_flags)) return -1;
       }
       set_coverage_slot_end(s, coverage_slot, s->last_ptr);
       if (s->token.val != op) {
@@ -24139,7 +24155,7 @@ QJS_STATIC __exception int js_parse_logical_and_or(JSParseState *s, int op,
   return 0;
 }
 
-/* allowed parse_flags: PF_ARROW_FUNC, PF_IN_ACCEPTED */
+/* allowed parse_flags: PF_IN_ACCEPTED */
 __exception int js_parse_cond_expr(JSParseState *s, int parse_flags) {
   int label1, label2;
 
@@ -24160,7 +24176,7 @@ __exception int js_parse_cond_expr(JSParseState *s, int parse_flags) {
       emit_op(s, OP_drop);
 
       coverage_slot = emit_coverage_slot(s, s->token.ptr);
-      if (js_parse_expr_binary(s, 8, parse_flags & ~PF_ARROW_FUNC)) return -1;
+      if (js_parse_expr_binary(s, 8, parse_flags)) return -1;
       set_coverage_slot_end(s, coverage_slot, s->last_ptr);
       if (s->token.val != TOK_DOUBLE_QUESTION_MARK) break;
     }
@@ -24196,7 +24212,7 @@ static void emit_return_internal(JSParseState *s, BOOL hasval,
 
 /* allowed parse_flags: PF_IN_ACCEPTED */
 __exception int js_parse_assign_expr(JSParseState *s, int parse_flags) {
-  int opcode, op, scope;
+  int opcode, op, scope, tok;
   JSAtom name0 = JS_ATOM_NULL;
   JSAtom name;
 #ifdef ENABLE_COMPATIBLE_MM
@@ -24341,11 +24357,51 @@ __exception int js_parse_assign_expr(JSParseState *s, int parse_flags) {
       return 0;
     }
   }
+  /* An ArrowFunction is an AssignmentExpression, so no operator, call or member
+     access can follow it. */
+  if (s->token.val == '(') {
+    if (!((s->experimental_lookahead & primjs::kSkipWrappedExpression) &&
+          primjs::StartsWithUnambiguousArrowWrapper(s->token.ptr,
+                                                    s->buf_end)) &&
+        !((s->experimental_lookahead & primjs::kSkipAssignmentScan) &&
+          primjs::CanSkipAssignmentLookahead(s->token.ptr, s->buf_end)) &&
+        js_parse_skip_parens_token(s, NULL, TRUE) == TOK_ARROW) {
+      return js_parse_function_decl(s, JS_PARSE_FUNC_ARROW, JS_FUNC_NORMAL,
+                                    JS_ATOM_NULL, s->token.ptr,
+                                    s->token.line_num);
+    }
+  } else if (s->token.val == TOK_IDENT && !s->token.u.ident.is_reserved) {
+    tok = peek_token(s, TRUE);
+    if (tok == TOK_ARROW) {
+      return js_parse_function_decl(s, JS_PARSE_FUNC_ARROW, JS_FUNC_NORMAL,
+                                    JS_ATOM_NULL, s->token.ptr,
+                                    s->token.line_num);
+    }
+    if (token_is_pseudo_keyword(s, JS_ATOM_async) && tok != TOK_FUNCTION &&
+        tok != '\n') {
+      const uint8_t *source_ptr = s->token.ptr;
+      int source_line_num = s->token.line_num;
+      JSParsePos pos;
+
+      js_parse_get_pos(s, &pos);
+      if (next_token(s)) return -1;
+      if ((s->token.val == '(' &&
+           js_parse_skip_parens_token(s, NULL, TRUE) == TOK_ARROW) ||
+          (s->token.val == TOK_IDENT && !s->token.u.ident.is_reserved &&
+           peek_token(s, TRUE) == TOK_ARROW)) {
+        return js_parse_function_decl(s, JS_PARSE_FUNC_ARROW, JS_FUNC_ASYNC,
+                                      JS_ATOM_NULL, source_ptr,
+                                      source_line_num);
+      }
+      /* not an arrow function: undo the token parsing */
+      if (js_parse_seek_token(s, &pos)) return -1;
+    }
+  }
   if (s->token.val == TOK_IDENT) {
     /* name0 is used to check for OP_set_name pattern, not duplicated */
     name0 = s->token.u.ident.atom;
   }
-  if (js_parse_cond_expr(s, parse_flags | PF_ARROW_FUNC)) return -1;
+  if (js_parse_cond_expr(s, parse_flags)) return -1;
 
   op = s->token.val;
   if (op == '=' || (op >= TOK_MUL_ASSIGN && op <= TOK_POW_ASSIGN)) {
@@ -24377,6 +24433,69 @@ __exception int js_parse_assign_expr(JSParseState *s, int parse_flags) {
       emit_op(s, op);
     }
     put_lvalue(s, opcode, scope, name, label, PUT_LVALUE_KEEP_TOP, FALSE);
+  } else if (op >= TOK_LAND_ASSIGN && op <= TOK_DOUBLE_QUESTION_MARK_ASSIGN) {
+    int label, label_skip, label_end, depth, coverage_slot, i;
+    if (next_token(s)) return -1;
+    if (get_lvalue(s, &opcode, &scope, &name, &label, &depth, TRUE, op) < 0)
+      return -1;
+#ifdef ENABLE_COMPATIBLE_MM
+    func_scope.PushLEPUSAtom(name);
+#endif
+
+    /* [depth] value: the right-hand side is evaluated and stored only when
+       the current value selects it */
+    emit_op(s, OP_dup);
+    if (op == TOK_DOUBLE_QUESTION_MARK_ASSIGN) {
+      int label_assign;
+      emit_op(s, OP_is_undefined);
+      label_assign = emit_goto(s, OP_if_true, -1);
+      emit_op(s, OP_dup);
+      emit_op(s, OP_is_null);
+      label_skip = emit_goto(s, OP_if_false, -1);
+      emit_label(s, label_assign);
+    } else {
+      label_skip =
+          emit_goto(s, op == TOK_LOR_ASSIGN ? OP_if_true : OP_if_false, -1);
+    }
+    emit_op(s, OP_drop);
+
+    coverage_slot = emit_coverage_slot(s, s->token.ptr);
+    if (js_parse_assign_expr(s, parse_flags)) {
+      if (!s->ctx->gc_enable) LEPUS_FreeAtom(s->ctx, name);
+      return -1;
+    }
+    set_coverage_slot_end(s, coverage_slot, s->last_ptr);
+
+    if ((opcode == OP_get_ref_value || opcode == OP_scope_get_var) &&
+        name == name0) {
+      set_object_name(s, name);
+    }
+
+    /* [depth] v -> v [depth] v, then store: the depth must stay as it is
+       because the other branch drops the same operands */
+    switch (depth) {
+      case 0:
+        emit_op(s, OP_dup);
+        break;
+      case 1:
+        emit_op(s, OP_insert2);
+        break;
+      case 2:
+        emit_op(s, OP_insert3);
+        break;
+      case 3:
+        emit_op(s, OP_insert4);
+        break;
+      default:
+        abort();
+    }
+    put_lvalue(s, opcode, scope, name, label, PUT_LVALUE_NOKEEP_DEPTH, FALSE);
+    label_end = emit_goto(s, OP_goto, -1);
+
+    emit_label(s, label_skip);
+    for (i = 0; i < depth; i++) emit_op(s, OP_nip);
+    emit_label(s, label_end);
+    emit_coverage_token_slot(s);
   }
   return 0;
 }
@@ -24420,6 +24539,7 @@ QJS_STATIC void push_break_entry(JSFunctionDef *fd, BlockEnv *be,
   be->label_iter = -1;
   be->scope_level = fd->scope_level;
   be->has_iterator = FALSE;
+  be->is_regular_stmt = FALSE;
 }
 
 QJS_STATIC void pop_break_entry(JSFunctionDef *fd) {
@@ -24444,7 +24564,8 @@ __exception int emit_break(JSParseState *s, JSAtom name, int is_cont) {
       return 0;
     }
     if (!is_cont && top->label_break != -1 &&
-        (name == JS_ATOM_NULL || top->label_name == name)) {
+        ((name == JS_ATOM_NULL && !top->is_regular_stmt) ||
+         top->label_name == name)) {
       emit_goto(s, OP_goto, top->label_break);
       return 0;
     }
@@ -24843,6 +24964,9 @@ QJS_STATIC __exception int js_parse_for_in_of(JSParseState *s, int label_name,
       emit_atom(s, var_name);
       emit_u16(s, fd->scope_level);
     }
+  } else if (!is_async && token_is_pseudo_keyword(s, JS_ATOM_async) &&
+             peek_token(s, FALSE) == TOK_OF) {
+    return js_parse_error(s, "'for of' expression cannot start with 'async'");
   } else {
     int skip_bits;
     if ((s->token.val == '[' || s->token.val == '{') &&
@@ -25057,6 +25181,7 @@ QJS_STATIC __exception int js_parse_statement_or_decl(JSParseState *s,
       label_break = new_label(s);
       push_break_entry(s->cur_func, &break_entry, label_name, label_break, -1,
                        0);
+      break_entry.is_regular_stmt = TRUE;
       if (!(s->cur_func->js_mode & JS_MODE_STRICT) &&
           (decl_mask & DECL_MASK_FUNC_WITH_LABEL)) {
         mask = DECL_MASK_FUNC | DECL_MASK_FUNC_WITH_LABEL;
@@ -29817,10 +29942,11 @@ QJS_STATIC BOOL code_has_label(CodeContext *s, int pos, int label) {
 /* return the target label, following the OP_goto jumps
    the first opcode at destination is stored in *pop
  */
-int find_jump_target(JSFunctionDef *s, int label, int *pop,
+int find_jump_target(JSFunctionDef *s, int label0, int *pop,
                      /* <Primjs begin> */ int64_t *pline /* <Primjs end>*/) {
-  int i, pos, op;
+  int i, pos, op, label;
 
+  label = label0;
   update_label(s, label, -1);
   for (i = 0; i < 10; i++) {
     assert(label >= 0 && label < s->label_count);
@@ -29849,7 +29975,10 @@ int find_jump_target(JSFunctionDef *s, int label, int *pop,
       break;
     }
   }
-  /* cycle detected, could issue a warning */
+  /* Cycle detected: keep the original target. Any other label of the cycle can
+     be reached by the code that follows every jump of the cycle, which would
+     remove all of these jumps. */
+  label = label0;
 done:
   *pop = op;
   update_label(s, label, +1);
@@ -38850,6 +38979,170 @@ fail:
   return LEPUS_EXCEPTION;
 }
 
+QJS_STATIC LEPUSValue js_array_toReversed(LEPUSContext *ctx,
+                                          LEPUSValueConst this_val, int argc,
+                                          LEPUSValueConst *argv) {
+  LEPUSValue obj, arr, val;
+  int64_t i, len;
+
+  arr = LEPUS_UNDEFINED;
+  obj = LEPUS_ToObject(ctx, this_val);
+  if (js_get_length64(ctx, &len, obj)) goto exception;
+  if (len > UINT32_MAX) {
+    LEPUS_ThrowRangeError(ctx, "invalid array length");
+    goto exception;
+  }
+  arr = LEPUS_NewArray(ctx);
+  if (LEPUS_IsException(arr)) goto exception;
+  for (i = 0; i < len; i++) {
+    val = JS_GetPropertyInt64(ctx, obj, len - 1 - i);
+    if (LEPUS_IsException(val)) goto exception;
+    if (JS_DefinePropertyValueInt64(ctx, arr, i, val,
+                                    LEPUS_PROP_C_W_E | LEPUS_PROP_THROW) < 0)
+      goto exception;
+  }
+  LEPUS_FreeValue(ctx, obj);
+  return arr;
+
+exception:
+  LEPUS_FreeValue(ctx, arr);
+  LEPUS_FreeValue(ctx, obj);
+  return LEPUS_EXCEPTION;
+}
+
+QJS_STATIC LEPUSValue js_array_with(LEPUSContext *ctx, LEPUSValueConst this_val,
+                                    int argc, LEPUSValueConst *argv) {
+  LEPUSValue obj, arr, val;
+  int64_t i, len, actual;
+  double index;
+
+  arr = LEPUS_UNDEFINED;
+  obj = LEPUS_ToObject(ctx, this_val);
+  if (js_get_length64(ctx, &len, obj)) goto exception;
+  if (LEPUS_ToFloat64(ctx, &index, argv[0])) goto exception;
+  index = isnan(index) ? 0 : trunc(index);
+  if (index < 0) index += len;
+  // The index is validated before the copy is created.
+  if (index < 0 || index >= len) {
+    LEPUS_ThrowRangeError(ctx, "invalid array index");
+    goto exception;
+  }
+  if (len > UINT32_MAX) {
+    LEPUS_ThrowRangeError(ctx, "invalid array length");
+    goto exception;
+  }
+  actual = static_cast<int64_t>(index);
+  arr = LEPUS_NewArray(ctx);
+  if (LEPUS_IsException(arr)) goto exception;
+  for (i = 0; i < len; i++) {
+    if (i == actual)
+      val = LEPUS_DupValue(ctx, argv[1]);
+    else
+      val = JS_GetPropertyInt64(ctx, obj, i);
+    if (LEPUS_IsException(val)) goto exception;
+    if (JS_DefinePropertyValueInt64(ctx, arr, i, val,
+                                    LEPUS_PROP_C_W_E | LEPUS_PROP_THROW) < 0)
+      goto exception;
+  }
+  LEPUS_FreeValue(ctx, obj);
+  return arr;
+
+exception:
+  LEPUS_FreeValue(ctx, arr);
+  LEPUS_FreeValue(ctx, obj);
+  return LEPUS_EXCEPTION;
+}
+
+QJS_STATIC LEPUSValue js_array_toSpliced(LEPUSContext *ctx,
+                                         LEPUSValueConst this_val, int argc,
+                                         LEPUSValueConst *argv) {
+  LEPUSValue obj, arr, val;
+  int64_t i, j, len, start, skip, new_len, item_count;
+
+  arr = LEPUS_UNDEFINED;
+  obj = LEPUS_ToObject(ctx, this_val);
+  if (js_get_length64(ctx, &len, obj)) goto exception;
+  start = 0;
+  skip = 0;
+  if (argc > 0 && JS_ToInt64Clamp(ctx, &start, argv[0], 0, len, len))
+    goto exception;
+  if (argc == 1) {
+    skip = len - start;
+  } else if (argc > 1 &&
+             JS_ToInt64Clamp(ctx, &skip, argv[1], 0, len - start, 0)) {
+    goto exception;
+  }
+  item_count = argc > 2 ? argc - 2 : 0;
+  new_len = len + item_count - skip;
+  if (new_len > MAX_SAFE_INTEGER) {
+    LEPUS_ThrowTypeError(ctx, "invalid array length");
+    goto exception;
+  }
+  if (new_len > UINT32_MAX) {
+    LEPUS_ThrowRangeError(ctx, "invalid array length");
+    goto exception;
+  }
+  arr = LEPUS_NewArray(ctx);
+  if (LEPUS_IsException(arr)) goto exception;
+  for (i = 0, j = 0; i < new_len; i++) {
+    if (i < start) {
+      val = JS_GetPropertyInt64(ctx, obj, i);
+    } else if (i < start + item_count) {
+      val = LEPUS_DupValue(ctx, argv[2 + (i - start)]);
+    } else {
+      val = JS_GetPropertyInt64(ctx, obj, start + skip + j++);
+    }
+    if (LEPUS_IsException(val)) goto exception;
+    if (JS_DefinePropertyValueInt64(ctx, arr, i, val,
+                                    LEPUS_PROP_C_W_E | LEPUS_PROP_THROW) < 0)
+      goto exception;
+  }
+  LEPUS_FreeValue(ctx, obj);
+  return arr;
+
+exception:
+  LEPUS_FreeValue(ctx, arr);
+  LEPUS_FreeValue(ctx, obj);
+  return LEPUS_EXCEPTION;
+}
+
+QJS_STATIC LEPUSValue js_array_toSorted(LEPUSContext *ctx,
+                                        LEPUSValueConst this_val, int argc,
+                                        LEPUSValueConst *argv) {
+  LEPUSValue obj, arr, val, ret;
+  int64_t i, len;
+
+  // The comparator is validated before the receiver is converted.
+  if (!LEPUS_IsUndefined(argv[0]) && check_function(ctx, argv[0]))
+    return LEPUS_EXCEPTION;
+  arr = LEPUS_UNDEFINED;
+  obj = LEPUS_ToObject(ctx, this_val);
+  if (js_get_length64(ctx, &len, obj)) goto exception;
+  if (len > UINT32_MAX) {
+    LEPUS_ThrowRangeError(ctx, "invalid array length");
+    goto exception;
+  }
+  arr = LEPUS_NewArray(ctx);
+  if (LEPUS_IsException(arr)) goto exception;
+  // Holes are read through the prototype chain, so the copy is dense.
+  for (i = 0; i < len; i++) {
+    val = JS_GetPropertyInt64(ctx, obj, i);
+    if (LEPUS_IsException(val)) goto exception;
+    if (JS_DefinePropertyValueInt64(ctx, arr, i, val,
+                                    LEPUS_PROP_C_W_E | LEPUS_PROP_THROW) < 0)
+      goto exception;
+  }
+  LEPUS_FreeValue(ctx, obj);
+  ret = js_array_sort(ctx, arr, argc, argv);
+  LEPUS_FreeValue(ctx, arr);
+  return ret;
+
+exception:
+  LEPUS_FreeValue(ctx, arr);
+  LEPUS_FreeValue(ctx, obj);
+  return LEPUS_EXCEPTION;
+}
+
 QJS_STATIC void js_array_iterator_finalizer(LEPUSRuntime *rt, LEPUSValue val) {
   LEPUSObject *p = LEPUS_VALUE_GET_OBJ(val);
   JSArrayIteratorData *it = p->u.array_iterator_data;
@@ -39071,6 +39364,10 @@ static const LEPUSCFunctionListEntry js_array_proto_funcs[] = {
     LEPUS_CFUNC_MAGIC_DEF("unshift", 1, js_array_push, 1),
     LEPUS_CFUNC_DEF("reverse", 0, js_array_reverse),
     LEPUS_CFUNC_DEF("sort", 1, js_array_sort),
+    LEPUS_CFUNC_DEF("toSorted", 1, js_array_toSorted),
+    LEPUS_CFUNC_DEF("toReversed", 0, js_array_toReversed),
+    LEPUS_CFUNC_DEF("toSpliced", 2, js_array_toSpliced),
+    LEPUS_CFUNC_DEF("with", 2, js_array_with),
     LEPUS_CFUNC_MAGIC_DEF("slice", 2, js_array_slice, 0),
     LEPUS_CFUNC_MAGIC_DEF("splice", 2, js_array_slice, 1),
     LEPUS_CFUNC_DEF("copyWithin", 2, js_array_copyWithin),
@@ -41548,13 +41845,19 @@ QJS_STATIC LEPUSValue js_compile_regexp(LEPUSContext *ctx,
         case 'u':
           mask = LRE_FLAG_UTF16;
           break;
+        case 'v':
+          mask = LRE_FLAG_UNICODE_SETS;
+          break;
         case 'y':
           mask = LRE_FLAG_STICKY;
           break;
         default:
           goto bad_flags;
       }
-      if ((re_flags & mask) != 0) {
+      /* a flag is given once, and 'u' and 'v' exclude each other */
+      if ((re_flags & mask) != 0 ||
+          ((re_flags | mask) & (LRE_FLAG_UTF16 | LRE_FLAG_UNICODE_SETS)) ==
+              (LRE_FLAG_UTF16 | LRE_FLAG_UNICODE_SETS)) {
       bad_flags:
         LEPUS_FreeCString(ctx, str);
         return LEPUS_ThrowSyntaxError(ctx, "invalid regular expression flags");
@@ -41564,6 +41867,7 @@ QJS_STATIC LEPUSValue js_compile_regexp(LEPUSContext *ctx,
     LEPUS_FreeCString(ctx, str);
   }
 
+  if (re_flags & LRE_FLAG_UNICODE_SETS) re_flags |= LRE_FLAG_UTF16;
   str = JS_ToCStringLen2_RC(ctx, &len, pattern, !(re_flags & LRE_FLAG_UTF16));
   if (!str) return LEPUS_EXCEPTION;
   re_bytecode_buf = lre_compile(&re_bytecode_len, error_msg, sizeof(error_msg),
@@ -41852,12 +42156,15 @@ QJS_STATIC LEPUSValue js_regexp_get_flag(LEPUSContext *ctx,
   if (!re) return LEPUS_EXCEPTION;
 
   flags = lre_get_flags(re->bytecode->u.str8);
+  /* the bytecode of a 'v' regexp also runs in unicode mode */
+  if (mask == LRE_FLAG_UTF16 && (flags & LRE_FLAG_UNICODE_SETS))
+    return LEPUS_FALSE;
   return LEPUS_NewBool(ctx, (flags & mask) != 0);
 }
 
 QJS_STATIC LEPUSValue js_regexp_get_flags(LEPUSContext *ctx,
                                           LEPUSValueConst this_val) {
-  char str[8], *p = str;
+  char str[16], *p = str;
   int res;
 
   if (LEPUS_VALUE_IS_NOT_OBJECT(this_val))
@@ -41881,6 +42188,10 @@ QJS_STATIC LEPUSValue js_regexp_get_flags(LEPUSContext *ctx,
                                   ctx, this_val, JS_ATOM_unicode, this_val, 0));
   if (res < 0) goto exception;
   if (res) *p++ = 'u';
+  res =
+      JS_ToBoolFree_RC(ctx, LEPUS_GetPropertyStr(ctx, this_val, "unicodeSets"));
+  if (res < 0) goto exception;
+  if (res) *p++ = 'v';
   res = JS_ToBoolFree_RC(ctx, LEPUS_GetPropertyStr(ctx, this_val, "sticky"));
   if (res < 0) goto exception;
   if (res) *p++ = 'y';
@@ -42331,7 +42642,11 @@ QJS_STATIC LEPUSValue js_regexp_test(LEPUSContext *ctx,
    other own property than lastIndex and the getters of RegExp.prototype are
    the original ones. These are the first properties of RegExp.prototype, in
    the order of js_regexp_proto_funcs: a slot is not used again once its
-   property is deleted, so it holds either that property or none. */
+   property is deleted, so it holds either that property or none.
+   js_regexp_flag_magic[] holds the magic of each of their getters; 'source'
+   is not read by the flags getter and is skipped. */
+static const int js_regexp_flag_magic[] = {0, 0, 1, 2, 4, 8, 16, 64, 32};
+
 QJS_STATIC BOOL js_regexp_has_original_flags(LEPUSContext *ctx,
                                              LEPUSValueConst rx) {
   LEPUSObject *p, *proto;
@@ -42345,11 +42660,12 @@ QJS_STATIC BOOL js_regexp_has_original_flags(LEPUSContext *ctx,
   if (p->class_id != JS_CLASS_REGEXP || p->shape->proto != proto ||
       p->shape->prop_count != 1)
     return FALSE;
-  if (proto->shape->prop_count < 8) return FALSE;
+  if (proto->shape->prop_count < (int)countof(js_regexp_flag_magic))
+    return FALSE;
   prs = get_shape_prop(proto->shape);
   pr = proto->prop;
   if (prs[0].atom != JS_ATOM_flags) return FALSE;
-  for (i = 0; i < 8; i++) {
+  for (i = 0; i < (int)countof(js_regexp_flag_magic); i++) {
     if (i == 1) continue; /* source */
     if ((prs[i].flags & LEPUS_PROP_TMASK) != LEPUS_PROP_GETSET) return FALSE;
     if (i == 0)
@@ -42359,7 +42675,7 @@ QJS_STATIC BOOL js_regexp_has_original_flags(LEPUSContext *ctx,
     if (!pr[i].u.getset.getter ||
         !JS_IsCFunction(ctx,
                         LEPUS_MKPTR(LEPUS_TAG_OBJECT, pr[i].u.getset.getter),
-                        ft.generic, i == 0 ? 0 : 1 << (i - 2)))
+                        ft.generic, js_regexp_flag_magic[i]))
       return FALSE;
   }
   return TRUE;
@@ -42590,7 +42906,8 @@ QJS_STATIC LEPUSValue js_regexp_Symbol_matchAll(LEPUSContext *ctx,
   it->iterated_string = S;
   strp = LEPUS_VALUE_GET_STRING(flags);
   it->global = string_indexof_char(strp, 'g', 0) >= 0;
-  it->unicode = string_indexof_char(strp, 'u', 0) >= 0;
+  it->unicode = string_indexof_char(strp, 'u', 0) >= 0 ||
+                string_indexof_char(strp, 'v', 0) >= 0;
   it->done = FALSE;
   LEPUS_SetOpaque(iter, it);
 
@@ -42943,7 +43260,8 @@ QJS_STATIC LEPUSValue js_regexp_Symbol_split(LEPUSContext *ctx,
       ctx, JS_GetPropertyInternal_RC(ctx, rx, JS_ATOM_flags, rx, 0));
   if (LEPUS_IsException(flags)) goto exception;
   strp = LEPUS_VALUE_GET_STRING(flags);
-  unicodeMatching = string_indexof_char(strp, 'u', 0) >= 0;
+  unicodeMatching = string_indexof_char(strp, 'u', 0) >= 0 ||
+                    string_indexof_char(strp, 'v', 0) >= 0;
   if (string_indexof_char(strp, 'y', 0) < 0) {
     flags = JS_ConcatString3(ctx, "", flags, "y");
     if (LEPUS_IsException(flags)) goto exception;
@@ -43038,6 +43356,7 @@ static const LEPUSCFunctionListEntry js_regexp_proto_funcs[] = {
     LEPUS_CGETSET_MAGIC_DEF("multiline", js_regexp_get_flag, NULL, 4),
     LEPUS_CGETSET_MAGIC_DEF("dotAll", js_regexp_get_flag, NULL, 8),
     LEPUS_CGETSET_MAGIC_DEF("unicode", js_regexp_get_flag, NULL, 16),
+    LEPUS_CGETSET_MAGIC_DEF("unicodeSets", js_regexp_get_flag, NULL, 64),
     LEPUS_CGETSET_MAGIC_DEF("sticky", js_regexp_get_flag, NULL, 32),
     LEPUS_CFUNC_DEF("exec", 1, js_regexp_exec),
     LEPUS_CFUNC_DEF("compile", 2, js_regexp_compile),

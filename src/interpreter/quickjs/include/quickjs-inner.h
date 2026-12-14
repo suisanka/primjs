@@ -561,6 +561,9 @@ struct LEPUSRuntime {
   // Appended to keep existing field offsets. primjs::kSkipWrappedExpression
   // etc., read once when the runtime is created.
   uint8_t parser_lookahead_flags;
+  /* Set by LEPUS_TerminateExecution(), possibly from another thread; read
+     with atomic accesses at the interrupt poll. */
+  uint32_t terminate_requested;
 };
 
 // Temporarily attributes allocations to the Runtime-wide common memory slot.
@@ -987,6 +990,12 @@ QJS_STATIC inline const JSVarRefGC *js_var_ref_gc(const JSVarRef *var_ref) {
 /* must be large enough to have a negligible runtime cost and small
    enough to call the interrupt callback often. */
 #define JS_INTERRUPT_COUNTER_INIT 10000
+
+inline bool js_is_terminate_requested(LEPUSRuntime *rt) {
+  return std::atomic_load_explicit(to_std_atomic32(&rt->terminate_requested),
+                                   std::memory_order_relaxed) != 0;
+}
+
 // <Primjs begin>
 #define DEFAULT_VIRTUAL_STACK_SIZE 1024 * 1024 * 4
 #define FALLBACK_VIRTUAL_STACK_SIZE 1024 * 1024 * 1
@@ -1227,8 +1236,9 @@ typedef struct JSVarDef {
   uint8_t is_const : 1;
   uint8_t is_lexical : 1;
   uint8_t is_captured : 1;
-  uint8_t var_kind : 4;   /* see JSVarKindEnum */
-  int func_pool_idx : 24; /* only used during compilation */
+  uint8_t var_kind : 4;          /* see JSVarKindEnum */
+  uint8_t is_static_private : 1; /* only used during class parsing */
+  int func_pool_idx : 24;        /* only used during compilation */
 } JSVarDef;
 
 /* Compact runtime/debug representation. Compilation-only fields such as
@@ -2545,6 +2555,7 @@ QJS_HIDE int add_fast_array_element_gc(LEPUSContext *ctx, LEPUSObject *p,
                                        LEPUSValue val, int flags);
 
 QJS_HIDE BOOL JS_IsUncatchableError_GC(LEPUSContext *ctx, LEPUSValueConst val);
+QJS_HIDE int js_poll_interrupts_slow_gc(LEPUSContext *ctx);
 QJS_HIDE JSAtom js_value_to_atom_gc(LEPUSContext *ctx, LEPUSValueConst val);
 QJS_HIDE JSAtom prim_get_interned_non_index_atom(LEPUSRuntime *rt,
                                                  JSString *str);
@@ -3402,7 +3413,8 @@ typedef struct BlockEnv {
   int label_catch;   /* catch handler of a try block, -1 if none */
   int label_iter;    /* the iterator values are the stack top, -1 if none */
   int scope_level;
-  int has_iterator;
+  uint8_t has_iterator : 1;
+  uint8_t is_regular_stmt : 1; /* labelled statement that is not a loop */
 } BlockEnv;
 
 typedef struct RelocEntry {
