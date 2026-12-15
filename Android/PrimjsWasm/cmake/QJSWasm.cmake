@@ -17,7 +17,7 @@ endif()
 
 include(${PRIMJS_ROOT}/src/wasm/JSBWasm.cmake)
 
-add_library(js_wasm_binding STATIC ${QJS_WASM3_SOURCES} ${QJS_PRISM_SOURCES}
+add_library(js_wasm_binding STATIC ${QJS_PRISM_SOURCES}
             ${PRIMJS_ROOT}/src/wasm/prism/prism_dummy.cc)
 
 target_include_directories(

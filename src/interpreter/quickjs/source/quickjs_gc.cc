@@ -1444,126 +1444,15 @@ static uint32_t hash_string(const JSString *str, uint32_t h) {
   return h;
 }
 
-class SeparableStringLeafIterator {
- public:
-  explicit SeparableStringLeafIterator(LEPUSValueConst value) {
-    stack_[stack_size_++] = value;
-  }
-
-  JSString *Next() {
-    while (stack_size_ != 0) {
-      LEPUSValueConst value = stack_[--stack_size_];
-      while (JS_IsSeparableString(value)) {
-        JSSeparableString *str = JS_GetSeparableString(value);
-        if (JS_IsSeparableStringFlat(str)) {
-          value = JS_GetSeparableStringFlatContent(str);
-          break;
-        }
-        DCHECK(stack_size_ < JS_STRING_ROPE_MAX_DEPTH);
-        stack_[stack_size_++] = str->right_op;
-        value = str->left_op;
-      }
-      DCHECK(LEPUS_VALUE_IS_STRING(value));
-      return LEPUS_VALUE_GET_STRING(value);
-    }
-    return nullptr;
-  }
-
- private:
-  LEPUSValueConst stack_[JS_STRING_ROPE_MAX_DEPTH];
-  uint32_t stack_size_ = 0;
-};
-
-static force_inline uint32_t
-string_or_separable_string_len(LEPUSValueConst value) {
-  if (LEPUS_VALUE_IS_STRING(value)) {
-    return LEPUS_VALUE_GET_STRING(value)->len;
-  }
-  return JS_GetSeparableString(value)->len;
-}
-
-static force_inline bool can_iterate_separable_string(LEPUSValueConst value) {
-  if (LEPUS_VALUE_IS_STRING(value)) return true;
-  JSSeparableString *str = JS_GetSeparableString(value);
-  return JS_IsSeparableStringFlat(str) ||
-         str->depth <= JS_STRING_ROPE_MAX_DEPTH;
-}
-
 static bool hash_string_rope_GC(LEPUSValueConst value, uint32_t *hash) {
-  if (!can_iterate_separable_string(value)) return false;
-
-  SeparableStringLeafIterator iterator(value);
-  JSString *str;
-  uint32_t h = *hash;
-  while ((str = iterator.Next()) != nullptr) {
-    h = hash_string(str, h);
-  }
-  *hash = h;
-  return true;
-}
-
-static int string_range_compare(const JSString *lhs, uint32_t lhs_pos,
-                                const JSString *rhs, uint32_t rhs_pos,
-                                uint32_t len) {
-  if (!lhs->is_wide_char && !rhs->is_wide_char) {
-    return memcmp(lhs->u.str8 + lhs_pos, rhs->u.str8 + rhs_pos, len);
-  }
-  for (uint32_t i = 0; i < len; i++) {
-    int lhs_char = lhs->is_wide_char ? lhs->u.str16[lhs_pos + i]
-                                     : lhs->u.str8[lhs_pos + i];
-    int rhs_char = rhs->is_wide_char ? rhs->u.str16[rhs_pos + i]
-                                     : rhs->u.str8[rhs_pos + i];
-    if (lhs_char != rhs_char) return lhs_char - rhs_char;
-  }
-  return 0;
+  return js_hash_separable_string(value, hash);
 }
 
 static bool string_or_separable_string_compare(LEPUSValueConst lhs,
                                                LEPUSValueConst rhs,
                                                bool equality_only,
                                                int *result) {
-  uint32_t lhs_len = string_or_separable_string_len(lhs);
-  uint32_t rhs_len = string_or_separable_string_len(rhs);
-  if (equality_only && lhs_len != rhs_len) {
-    *result = 1;
-    return true;
-  }
-  if (!can_iterate_separable_string(lhs) ||
-      !can_iterate_separable_string(rhs)) {
-    return false;
-  }
-
-  SeparableStringLeafIterator lhs_iterator(lhs);
-  SeparableStringLeafIterator rhs_iterator(rhs);
-  JSString *lhs_str = lhs_iterator.Next();
-  JSString *rhs_str = rhs_iterator.Next();
-  uint32_t lhs_pos = 0;
-  uint32_t rhs_pos = 0;
-  uint32_t len = min_uint32(lhs_len, rhs_len);
-  while (len != 0) {
-    while (lhs_pos == lhs_str->len) {
-      lhs_str = lhs_iterator.Next();
-      lhs_pos = 0;
-    }
-    while (rhs_pos == rhs_str->len) {
-      rhs_str = rhs_iterator.Next();
-      rhs_pos = 0;
-    }
-    uint32_t compare_len =
-        min_uint32(lhs_str->len - lhs_pos, rhs_str->len - rhs_pos);
-    compare_len = min_uint32(compare_len, len);
-    int compare_result =
-        string_range_compare(lhs_str, lhs_pos, rhs_str, rhs_pos, compare_len);
-    if (compare_result != 0) {
-      *result = compare_result;
-      return true;
-    }
-    lhs_pos += compare_len;
-    rhs_pos += compare_len;
-    len -= compare_len;
-  }
-  *result = lhs_len == rhs_len ? 0 : (lhs_len < rhs_len ? -1 : 1);
-  return true;
+  return js_separable_string_compare(lhs, rhs, equality_only, result);
 }
 
 // <Primjs begin>
@@ -2688,11 +2577,14 @@ LEPUSValue JS_GetSeparableStringContentNotDup_GC(LEPUSContext *ctx,
     return JS_GetSeparableStringFlatContent(separable_string);
   }
 
-  HandleScope func_scope(ctx->rt);
+  HandleScope func_scope(ctx, &val, HANDLE_TYPE_LEPUS_VALUE);
   GCRawStringBuffer b_s(ctx);
   StringBuffer *b = &b_s;
-  string_buffer_init_raw_gc(ctx, &b_s, separable_string->len,
-                            separable_string->is_wide_char);
+  if (string_buffer_init_raw_gc(ctx, &b_s, separable_string->len,
+                                separable_string->is_wide_char)) {
+    return LEPUS_EXCEPTION;
+  }
+  separable_string = JS_GetSeparableString(val);
 
   CStack stack(ctx->rt, separable_string->depth);
   auto *cur = separable_string;
@@ -2727,6 +2619,7 @@ LEPUSValue JS_GetSeparableStringContentNotDup_GC(LEPUSContext *ctx,
   /* Keep the rope intact on failure (e.g. out of memory), so that it can
      still be read once memory is available again. */
   if (LEPUS_IsException(flat_content)) return LEPUS_EXCEPTION;
+  separable_string = JS_GetSeparableString(val);
   HeapObjStore(ctx, &separable_string->left_op, flat_content);
   separable_string->right_op = LEPUS_NULL;
   return JS_GetSeparableStringFlatContent(separable_string);
@@ -4820,6 +4713,8 @@ JSPropertyGC *add_property_gc(LEPUSContext *ctx, LEPUSObject *p, JSAtom prop,
       /*  the property array may need to be resized */
       if (new_sh->prop_size != sh->prop_size) {
         JSPropertyGC *new_prop;
+        // realloc may free the old array before p->gc_prop is updated.
+        ProfilerUnsafeScope profiler_unsafe(ctx->rt);
         if (IS_IN_OBJECT_PROP(p, p->gc_prop)) {
           if (likely(new_sh->prop_size <= LEPUS_IN_OBJECT_PROPERTY_SIZE)) {
             new_prop = p->gc_prop;
@@ -7704,8 +7599,12 @@ static BOOL js_strict_eq2(LEPUSContext *ctx, LEPUSValue op1, LEPUSValue op2,
           res = compare_result == 0;
         } else {
           auto content = JS_GetSeparableStringContent_GC(ctx, op2);
-          HandleScope block_scope(ctx, &content, HANDLE_TYPE_LEPUS_VALUE);
-          res = js_strict_eq2(ctx, op1, content, eq_mode);
+          if (LEPUS_IsException(content)) {
+            res = FALSE;
+          } else {
+            HandleScope block_scope(ctx, &content, HANDLE_TYPE_LEPUS_VALUE);
+            res = js_strict_eq2(ctx, op1, content, eq_mode);
+          }
         }
       } else if (tag1 != tag2) {
         res = FALSE;
@@ -7731,10 +7630,18 @@ static BOOL js_strict_eq2(LEPUSContext *ctx, LEPUSValue op1, LEPUSValue op2,
           res = compare_result == 0;
         } else {
           auto content_1 = JS_GetSeparableStringContent_GC(ctx, op1);
-          auto content_2 = JS_GetSeparableStringContent_GC(ctx, op2);
-          HandleScope block_scope(ctx, &content_1, HANDLE_TYPE_LEPUS_VALUE);
-          block_scope.PushHandle(&content_2, HANDLE_TYPE_LEPUS_VALUE);
-          res = js_strict_eq2(ctx, content_1, content_2, eq_mode);
+          if (LEPUS_IsException(content_1)) {
+            res = FALSE;
+          } else {
+            HandleScope block_scope(ctx, &content_1, HANDLE_TYPE_LEPUS_VALUE);
+            auto content_2 = JS_GetSeparableStringContent_GC(ctx, op2);
+            if (LEPUS_IsException(content_2)) {
+              res = FALSE;
+            } else {
+              block_scope.PushHandle(&content_2, HANDLE_TYPE_LEPUS_VALUE);
+              res = js_strict_eq2(ctx, content_1, content_2, eq_mode);
+            }
+          }
         }
       } else if (tag2 == LEPUS_TAG_STRING) {
         res = js_strict_eq2(ctx, op2, op1, eq_mode);
@@ -9520,8 +9427,8 @@ static LEPUSValue async_func_resume(LEPUSContext *ctx, JSAsyncFunctionState *s,
 
 static void free_generator_stack_rt(LEPUSRuntime *rt, JSGeneratorData *s) {
   if (s->state == JS_GENERATOR_STATE_COMPLETED) return;
-  async_func_free(rt, &s->func_state);
   s->state = JS_GENERATOR_STATE_COMPLETED;
+  async_func_free(rt, &s->func_state);
 }
 
 static void free_generator_stack(LEPUSContext *ctx, JSGeneratorData *s) {
@@ -12320,7 +12227,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
       if (js_parse_block(s)) goto fail;
       break;
     case TOK_RETURN:
-      if (s->cur_func->is_eval) {
+      if (s->cur_func->is_eval ||
+          s->cur_func->func_type == JS_PARSE_FUNC_CLASS_STATIC_INIT) {
         js_parse_error(s, "return not in a function");
         goto fail;
       }
@@ -13184,11 +13092,13 @@ __exception int js_parse_function_decl2_GC(
        func_type == JS_PARSE_FUNC_SETTER ||
        func_type == JS_PARSE_FUNC_CLASS_CONSTRUCTOR ||
        func_type == JS_PARSE_FUNC_DERIVED_CLASS_CONSTRUCTOR);
-  fd->has_arguments_binding = (func_type != JS_PARSE_FUNC_ARROW);
+  fd->has_arguments_binding = (func_type != JS_PARSE_FUNC_ARROW &&
+                               func_type != JS_PARSE_FUNC_CLASS_STATIC_INIT);
   fd->has_this_binding = fd->has_arguments_binding;
   fd->is_derived_class_constructor =
       (func_type == JS_PARSE_FUNC_DERIVED_CLASS_CONSTRUCTOR);
-  if (func_type == JS_PARSE_FUNC_ARROW) {
+  if (func_type == JS_PARSE_FUNC_ARROW ||
+      func_type == JS_PARSE_FUNC_CLASS_STATIC_INIT) {
     fd->new_target_allowed = fd->parent->new_target_allowed;
     fd->super_call_allowed = fd->parent->super_call_allowed;
     fd->super_allowed = fd->parent->super_allowed;
@@ -13237,7 +13147,7 @@ __exception int js_parse_function_decl2_GC(
     name = s->token.u.ident.atom;
     if (add_arg(ctx, fd, name) < 0) goto fail;
     fd->defined_arg_count = 1;
-  } else {
+  } else if (func_type != JS_PARSE_FUNC_CLASS_STATIC_INIT) {
     if (s->token.val == '(') {
       int skip_bits;
       BOOL has_ellipsis = FALSE;
@@ -13417,7 +13327,8 @@ __exception int js_parse_function_decl2_GC(
     fd->scope_first = fd->scopes[fd->scope_level].first;
   }
 
-  if (next_token(s)) goto fail;
+  /* a class static block has no parameter list to leave */
+  if (func_type != JS_PARSE_FUNC_CLASS_STATIC_INIT && next_token(s)) goto fail;
 
   /* generator function: yield after the parameters are evaluated */
   if (func_kind == JS_FUNC_GENERATOR || func_kind == JS_FUNC_ASYNC_GENERATOR)
@@ -13458,7 +13369,8 @@ __exception int js_parse_function_decl2_GC(
 
   if (js_parse_expect(s, '{')) goto fail;
 
-  if (js_parse_directives(s)) goto fail;
+  if (func_type != JS_PARSE_FUNC_CLASS_STATIC_INIT && js_parse_directives(s))
+    goto fail;
 
   /* in strict_mode, check function and argument names */
   if (js_parse_function_check_names(s, fd, func_name)) goto fail;
@@ -13687,9 +13599,8 @@ LEPUSValue JS_EvalFunction_GC(LEPUSContext *ctx, LEPUSValue fun_obj,
 }
 
 #ifndef NO_QUICKJS_COMPILER
-/* 'input' must be zero terminated i.e. input[input_len] = '\0'. */
 static LEPUSValue __JS_EvalInternal_GC(
-    LEPUSContext *ctx, LEPUSValueConst this_obj, const char *input,
+    LEPUSContext *ctx, LEPUSValueConst this_obj, const char *raw_input,
     size_t input_len, const char *filename, int flags, int scope_idx,
     bool debugger_eval, LEPUSStackFrame *debugger_frame, int start_line_number,
     int32_t runtime_id) {
@@ -13702,6 +13613,9 @@ static LEPUSValue __JS_EvalInternal_GC(
   JSFunctionDef *fd;
   LEPUSModuleDef *m;
   LEPUSScriptSource *script = nullptr;
+  ScopedNulTerminatedInput nul_input;
+  const char *input = nul_input.Init(raw_input, input_len);
+  if (unlikely(!input)) return LEPUS_ThrowOutOfMemory(ctx);
 
   js_parse_init(ctx, s, input, input_len, filename, start_line_number);
   HandleScope func_scope(ctx, &s->token, HANDLE_TYPE_LEPUS_TOKEN);
@@ -13820,6 +13734,7 @@ static LEPUSValue __JS_EvalInternal_GC(
     if (js_resolve_module(ctx, m) < 0) goto fail1;
     fun_obj = LEPUS_MKPTR(LEPUS_TAG_MODULE, m);
   }
+  nul_input.Reset();
   if (flags & LEPUS_EVAL_FLAG_COMPILE_ONLY) {
     ret_val = fun_obj;
   } else {
@@ -15361,8 +15276,9 @@ LEPUSValue JS_DeepEqual_GC(LEPUSContext *ctx, LEPUSValueConst obj1,
     return LEPUS_NewBool(ctx, FALSE);
   }
   // for object compare
-  LEPUSObject *p1 = LEPUS_VALUE_GET_OBJ(obj1);
-  LEPUSObject *p2 = LEPUS_VALUE_GET_OBJ(obj2);
+  LEPUSValue left_obj = obj1, right_obj = obj2;
+  LEPUSObject *p1 = LEPUS_VALUE_GET_OBJ(left_obj);
+  LEPUSObject *p2 = LEPUS_VALUE_GET_OBJ(right_obj);
   uint32_t i;
   JSShape *sh1, *sh2;
   JSShapeProperty *pr1, *pr2;
@@ -15371,6 +15287,8 @@ LEPUSValue JS_DeepEqual_GC(LEPUSContext *ctx, LEPUSValueConst obj1,
   HandleScope func_scope(ctx, &val1, HANDLE_TYPE_LEPUS_VALUE);
   func_scope.PushHandle(&val2, HANDLE_TYPE_LEPUS_VALUE);
   func_scope.PushHandle(&result, HANDLE_TYPE_LEPUS_VALUE);
+  func_scope.PushHandle(&left_obj, HANDLE_TYPE_LEPUS_VALUE);
+  func_scope.PushHandle(&right_obj, HANDLE_TYPE_LEPUS_VALUE);
   JSAtom atom;
   if (p1->class_id != p2->class_id) {
     goto fail;
@@ -15382,15 +15300,15 @@ LEPUSValue JS_DeepEqual_GC(LEPUSContext *ctx, LEPUSValueConst obj1,
 
   if (p1->class_id == JS_CLASS_ARRAY) {
     uint32_t len1, len2;
-    if (js_get_length32_gc(ctx, &len1, obj1) ||
-        js_get_length32_gc(ctx, &len2, obj2)) {
+    if (js_get_length32_gc(ctx, &len1, left_obj) ||
+        js_get_length32_gc(ctx, &len2, right_obj)) {
       goto fail;
     }
     if (len1 != len2) goto fail;
 
     for (i = 0; i < len1; i++) {
-      val1 = JS_GetPropertyUint32_GC(ctx, obj1, i);
-      val2 = JS_GetPropertyUint32_GC(ctx, obj2, i);
+      val1 = JS_GetPropertyUint32_GC(ctx, left_obj, i);
+      val2 = JS_GetPropertyUint32_GC(ctx, right_obj, i);
       if (LEPUS_IsException(val1) || LEPUS_IsException(val2)) goto fail;
       result = JS_DeepEqual_GC(ctx, val1, val2);
       if (!LEPUS_VALUE_GET_BOOL(result)) goto fail;
@@ -15403,23 +15321,62 @@ LEPUSValue JS_DeepEqual_GC(LEPUSContext *ctx, LEPUSValueConst obj1,
     sh2 = p2->shape;
     if (sh1->prop_count != sh2->prop_count) goto fail;
     int prop_count1 = sh1->prop_count, prop_count2 = sh2->prop_count;
-    for (i = 0, pr1 = get_shape_prop(sh1), pr2 = get_shape_prop(sh2);
-         i < sh1->prop_count; i++, pr1++, pr2++) {
-      atom = pr1->atom;
-      if (atom == JS_ATOM_NULL && pr1->flags == 0) prop_count1--;
-      if (pr2->atom == JS_ATOM_NULL && pr2->flags == 0) prop_count2--;
-      if (atom != JS_ATOM_NULL && JS_AtomIsString(ctx, atom) &&
-          (pr1->flags & LEPUS_PROP_ENUMERABLE)) {
-        /* DeepEqual is data-only: a helper slot (getset/var_ref/autoinit)
-         * cannot be read as a value and recursed on safely, so reject it
-         * without interpreting or executing it. The obj2 counterpart is still
-         * resolved through the normal property path so behavior does not
-         * depend on the property storage layout. */
-        if ((pr1->flags & LEPUS_PROP_TMASK) != LEPUS_PROP_NORMAL) goto fail;
-        val2 = JS_GetPropertyInternal_GC(ctx, obj2, atom, obj2, 0);
+    {
+      uint32_t max_props = static_cast<uint32_t>(sh1->prop_count);
+      ScopedLEPUSValueArray left_vals(ctx);
+      LEPUSValue *vals = left_vals.Allocate(max_props);
+      if (!vals) goto fail;
+      LEPUSPropertyEnum *atoms = nullptr;
+      if (max_props > 0) {
+        atoms = static_cast<LEPUSPropertyEnum *>(
+            lepus_mallocz(ctx, sizeof(atoms[0]) * max_props,
+                          ALLOC_TAG_LEPUSPropertyEnumArray));
+        if (!atoms) goto fail;
+        func_scope.PushHandle(atoms, HANDLE_TYPE_DIR_HEAP_OBJ);
+      }
+      // Re-fetch after GC-capable allocation before scanning shape/props.
+      p1 = LEPUS_VALUE_GET_OBJ(left_obj);
+      p2 = LEPUS_VALUE_GET_OBJ(right_obj);
+      sh1 = p1->shape;
+      sh2 = p2->shape;
+      if (sh1->prop_count != sh2->prop_count ||
+          static_cast<uint32_t>(sh1->prop_count) != max_props) {
+        goto fail;
+      }
+      prop_count1 = sh1->prop_count;
+      prop_count2 = sh2->prop_count;
+      uint32_t snap_count = 0;
+      for (i = 0, pr1 = get_shape_prop(sh1), pr2 = get_shape_prop(sh2);
+           i < max_props; i++, pr1++, pr2++) {
+        atom = pr1->atom;
+        if (atom == JS_ATOM_NULL && pr1->flags == 0) prop_count1--;
+        if (pr2->atom == JS_ATOM_NULL && pr2->flags == 0) prop_count2--;
+        if (atom != JS_ATOM_NULL && JS_AtomIsString(ctx, atom) &&
+            (pr1->flags & LEPUS_PROP_ENUMERABLE)) {
+          /* DeepEqual is data-only: a helper slot (getset/var_ref/autoinit)
+           * cannot be read as a value and recursed on safely, so reject it
+           * without interpreting or executing it. The obj2 counterpart is still
+           * resolved through the normal property path so behavior does not
+           * depend on the property storage layout. */
+          if ((pr1->flags & LEPUS_PROP_TMASK) != LEPUS_PROP_NORMAL) {
+            atoms[snap_count].atom = JS_ATOM_NULL;
+            atoms[snap_count].is_enumerable = 1;
+            vals[snap_count] = LEPUS_UNDEFINED;
+            snap_count++;
+            break;
+          }
+          atoms[snap_count].atom = atom;
+          atoms[snap_count].is_enumerable = 0;
+          vals[snap_count] = p1->gc_prop[i].u.value;
+          snap_count++;
+        }
+      }
+      for (uint32_t k = 0; k < snap_count; k++) {
+        if (atoms[k].is_enumerable) goto fail;
+        val2 = JS_GetPropertyInternal_GC(ctx, right_obj, atoms[k].atom,
+                                         right_obj, 0);
         if (LEPUS_IsException(val2)) goto fail;
-        val1 = p1->gc_prop[i].u.value;
-        result = JS_DeepEqual_GC(ctx, val1, val2);
+        result = JS_DeepEqual_GC(ctx, vals[k], val2);
         if (!LEPUS_VALUE_GET_BOOL(result)) goto fail;
       }
     }
@@ -15445,6 +15402,8 @@ void JS_IterateObject_GC(LEPUSContext *ctx, LEPUSValue obj,
   JSAtom atom;
   LEPUSValue atomValue = LEPUS_UNDEFINED;
   HandleScope func_scope(ctx, &atomValue, HANDLE_TYPE_LEPUS_VALUE);
+  func_scope.PushHandle(&obj, HANDLE_TYPE_LEPUS_VALUE);
+  func_scope.PushHandle(&val, HANDLE_TYPE_LEPUS_VALUE);
   if (p->class_id == JS_CLASS_ARRAY) {
     if (js_get_length32_gc(ctx, &len, obj)) return;
     for (i = 0; i < len; i++) {
@@ -15453,21 +15412,51 @@ void JS_IterateObject_GC(LEPUSContext *ctx, LEPUSValue obj,
       callback(ctx, LEPUS_NewInt32(ctx, i), val, pfunc, raw_data);
     }
   } else {
+    uint32_t max_props = static_cast<uint32_t>(p->shape->prop_count);
+    if (max_props == 0) return;
+    ScopedLEPUSValueArray snap_vals(ctx);
+    LEPUSValue *vals = snap_vals.Allocate(max_props);
+    if (!vals) {
+      LEPUS_ThrowOutOfMemory(ctx);
+      return;
+    }
+    LEPUSPropertyEnum *atoms = static_cast<LEPUSPropertyEnum *>(lepus_mallocz(
+        ctx, sizeof(atoms[0]) * max_props, ALLOC_TAG_LEPUSPropertyEnumArray));
+    if (!atoms) return;
+    func_scope.PushHandle(atoms, HANDLE_TYPE_DIR_HEAP_OBJ);
+
+    p = LEPUS_VALUE_GET_OBJ(obj);
     sh = p->shape;
-    for (i = 0, pr = get_shape_prop(sh); i < sh->prop_count; i++, pr++) {
+    uint32_t limit =
+        min_uint32(max_props, static_cast<uint32_t>(sh->prop_count));
+    uint32_t snap_count = 0;
+    for (i = 0, pr = get_shape_prop(sh); i < limit; i++, pr++) {
       atom = pr->atom;
       if (atom != JS_ATOM_NULL && JS_AtomIsString(ctx, atom) &&
           (pr->flags & LEPUS_PROP_ENUMERABLE)) {
         if (pr->flags & LEPUS_PROP_TMASK) {
-          LEPUS_ThrowTypeError(ctx, "only value properties are supported");
-          return;
+          atoms[snap_count].atom = JS_ATOM_NULL;
+          atoms[snap_count].is_enumerable = 1;
+          vals[snap_count] = LEPUS_UNDEFINED;
+          snap_count++;
+          break;
         }
-        atomValue = JS_AtomToValue_GC(ctx, atom);
-        callback(ctx, atomValue, p->gc_prop[i].u.value, pfunc, raw_data);
+        atoms[snap_count].atom = atom;
+        atoms[snap_count].is_enumerable = 0;
+        vals[snap_count] = p->gc_prop[i].u.value;
+        snap_count++;
       }
     }
+    for (uint32_t k = 0; k < snap_count; k++) {
+      if (atoms[k].is_enumerable) {
+        LEPUS_ThrowTypeError(ctx, "only value properties are supported");
+        return;
+      }
+      atomValue = JS_AtomToValue_GC(ctx, atoms[k].atom);
+      if (LEPUS_IsException(atomValue)) return;
+      callback(ctx, atomValue, vals[k], pfunc, raw_data);
+    }
   }
-  return;
 }
 int JS_GetLength_GC(LEPUSContext *ctx, LEPUSValue val) {
   int64_t tag = LEPUS_VALUE_GET_NORM_TAG(val);
@@ -15920,14 +15909,17 @@ LEPUSValue js_function_apply_gc(LEPUSContext *ctx, LEPUSValueConst this_val,
       magic != 2) {
     return JS_Call_GC(ctx, this_val, this_arg, 0, NULL);
   }
+  LEPUSValue func_val = this_val, recv_val = this_arg;
+  HandleScope func_scope(ctx, &func_val, HANDLE_TYPE_LEPUS_VALUE);
+  func_scope.PushHandle(&recv_val, HANDLE_TYPE_LEPUS_VALUE);
   ScopedLEPUSValueArray arg_list(ctx);
   tab = build_arg_list(ctx, &len, array_arg, arg_list);
   if (!tab) return LEPUS_EXCEPTION;
   if (magic & 1) {
-    ret = JS_CallConstructor2_GC(ctx, this_val, this_arg, len,
+    ret = JS_CallConstructor2_GC(ctx, func_val, recv_val, len,
                                  reinterpret_cast<LEPUSValueConst *>(tab));
   } else {
-    ret = JS_Call_GC(ctx, this_val, this_arg, len,
+    ret = JS_Call_GC(ctx, func_val, recv_val, len,
                      reinterpret_cast<LEPUSValueConst *>(tab));
   }
   return ret;
@@ -18479,7 +18471,11 @@ QJS_STATIC int js_string_get_own_property(LEPUSContext *ctx,
     auto &data = p->u.object_data;
 
     if (JS_IsSeparableString(data)) {
-      data = JS_GetSeparableStringContent_GC(ctx, data);
+      HandleScope func_scope(ctx, &obj, HANDLE_TYPE_LEPUS_VALUE);
+      auto content = JS_GetSeparableStringContent_GC(ctx, data);
+      if (LEPUS_IsException(content)) return -1;
+      p = LEPUS_VALUE_GET_OBJ(obj);
+      HeapObjStore(ctx, &p->u.object_data, content);
     }
     if (LEPUS_VALUE_IS_STRING(p->u.object_data)) {
       p1 = LEPUS_VALUE_GET_STRING(p->u.object_data);
@@ -18535,8 +18531,11 @@ static int js_string_define_own_property(LEPUSContext *ctx,
     auto &data = p->u.object_data;
 
     if (JS_IsSeparableString(data)) {
+      func_scope.PushHandle(&this_obj, HANDLE_TYPE_LEPUS_VALUE);
       auto content = JS_GetSeparableStringContent_GC(ctx, data);
-      data = content;
+      if (LEPUS_IsException(content)) return -1;
+      p = LEPUS_VALUE_GET_OBJ(this_obj);
+      HeapObjStore(ctx, &p->u.object_data, content);
     }
 
     if (!LEPUS_VALUE_IS_STRING(p->u.object_data)) goto def;
@@ -18546,8 +18545,12 @@ static int js_string_define_own_property(LEPUSContext *ctx,
     /* check that the same value is configured */
     if (flags & LEPUS_PROP_HAS_VALUE) {
       if (JS_IsSeparableString(val)) {
+        func_scope.PushHandle(&this_obj, HANDLE_TYPE_LEPUS_VALUE);
         val = JS_GetSeparableStringContentNotDup_GC(ctx, val);
+        if (LEPUS_IsException(val)) return -1;
         func_scope.PushHandle(&val, HANDLE_TYPE_LEPUS_VALUE);
+        p = LEPUS_VALUE_GET_OBJ(this_obj);
+        p1 = LEPUS_VALUE_GET_STRING(p->u.object_data);
       }
       if (!LEPUS_VALUE_IS_STRING(val)) goto fail;
       p2 = LEPUS_VALUE_GET_STRING(val);
@@ -19651,6 +19654,21 @@ static LEPUSValue js_string_localeCompare(LEPUSContext *ctx,
   return LEPUS_NewInt32(ctx, cmp);
 }
 
+/* Native Unicode loops call the interrupt handler themselves between chunks
+   of UNICODE_INTERRUPT_CHUNK characters, rather than spend the VM instruction
+   counter, and never for a string of at most one chunk. */
+static int js_unicode_interrupt(void *opaque) {
+  return js_poll_interrupts_slow_gc(static_cast<LEPUSContext *>(opaque));
+}
+
+/* Return the end of the chunk of [pos, len) that starts at 'pos', polling
+   first unless 'pos' is 0, or -1 if interrupted. */
+static int js_unicode_chunk(LEPUSContext *ctx, int pos, int len) {
+  if (pos != 0 && js_poll_interrupts_slow_gc(ctx)) return -1;
+  return len - pos > UNICODE_INTERRUPT_CHUNK ? pos + UNICODE_INTERRUPT_CHUNK
+                                             : len;
+}
+
 static LEPUSValue js_string_toLowerCase(LEPUSContext *ctx,
                                         LEPUSValueConst this_val, int argc,
                                         LEPUSValueConst *argv, int to_lower) {
@@ -19668,15 +19686,25 @@ static LEPUSValue js_string_toLowerCase(LEPUSContext *ctx,
   if (p->len == 0) return val;
   if (string_buffer_init_raw_gc(ctx, &b_s, p->len)) goto fail;
   for (i = 0; i < p->len;) {
-    c = string_getc(p, &i);
-    if (c == 0x3a3 && to_lower && test_final_sigma(p, i - 1)) {
-      res[0] = 0x3c2; /* final sigma */
-      l = 1;
-    } else {
-      l = lre_case_conv(res, c, to_lower);
-    }
-    for (j = 0; j < l; j++) {
-      if (string_buffer_putc(b, res[j])) goto fail;
+    int stop = js_unicode_chunk(ctx, i, p->len);
+    if (stop < 0) goto fail;
+    while (i < stop) {
+      c = string_getc(p, &i);
+      int final_sigma = 0;
+      if (c == 0x3a3 && to_lower) {
+        final_sigma = test_final_sigma_with_interrupt(
+            p, i - 1, js_unicode_interrupt, ctx);
+        if (final_sigma < 0) goto fail;
+      }
+      if (final_sigma) {
+        res[0] = 0x3c2; /* final sigma */
+        l = 1;
+      } else {
+        l = lre_case_conv(res, c, to_lower);
+      }
+      for (j = 0; j < l; j++) {
+        if (string_buffer_putc(b, res[j])) goto fail;
+      }
     }
   }
   return string_buffer_end(b);
@@ -19706,7 +19734,12 @@ static int JS_ToUTF32String(LEPUSContext *ctx, uint32_t **pbuf,
   if (!buf) {
     goto fail;
   }
-  for (i = j = 0; i < len;) buf[j++] = string_getc(p, &i);
+  func_scope.PushHandle(&buf, HANDLE_TYPE_HEAP_OBJ);
+  for (i = j = 0; i < len;) {
+    int stop = js_unicode_chunk(ctx, i, len);
+    if (stop < 0) goto fail;
+    while (i < stop) buf[j++] = string_getc(p, &i);
+  }
   *pbuf = buf;
   return j;
 fail:
@@ -19720,8 +19753,12 @@ static LEPUSValue JS_NewUTF32String(LEPUSContext *ctx, const uint32_t *buf,
   GCRawStringBuffer b_s(ctx);
   StringBuffer *b = &b_s;
   if (string_buffer_init_raw_gc(ctx, &b_s, len)) return LEPUS_EXCEPTION;
-  for (i = 0; i < len; i++) {
-    if (string_buffer_putc(b, buf[i])) goto fail;
+  for (i = 0; i < len;) {
+    int stop = js_unicode_chunk(ctx, i, len);
+    if (stop < 0) goto fail;
+    for (; i < stop; i++) {
+      if (string_buffer_putc(b, buf[i])) goto fail;
+    }
   }
   return string_buffer_end(b);
 fail:
@@ -19773,7 +19810,8 @@ static LEPUSValue js_string_normalize(LEPUSContext *ctx,
   }
 
   out_len =
-      unicode_normalize(&out_buf, buf, buf_len, n_type, ctx->rt, ctx, nullptr);
+      unicode_normalize_with_interrupt(&out_buf, buf, buf_len, n_type, ctx->rt,
+                                       ctx, nullptr, js_unicode_interrupt, ctx);
   if (out_len < 0) return LEPUS_EXCEPTION;
   val = JS_NewUTF32String(ctx, out_buf, out_len);
   system_free(out_buf);
@@ -20458,16 +20496,19 @@ LEPUSValue js_regexp_constructor_internal_gc(LEPUSContext *ctx,
   JSRegExp *re;
   HandleScope func_scope(ctx);
 
+  func_scope.PushHandle(&pattern, HANDLE_TYPE_LEPUS_VALUE);
+  func_scope.PushHandle(&bc, HANDLE_TYPE_LEPUS_VALUE);
+
   if (JS_IsSeparableString(pattern)) {
     auto content = JS_GetSeparableStringContent_GC(ctx, pattern);
+    if (LEPUS_IsException(content)) return LEPUS_EXCEPTION;
     pattern = content;
-    func_scope.PushHandle(&pattern, HANDLE_TYPE_LEPUS_VALUE);
   }
 
   if (JS_IsSeparableString(bc)) {
     auto content = JS_GetSeparableStringContent_GC(ctx, bc);
+    if (LEPUS_IsException(content)) return LEPUS_EXCEPTION;
     bc = content;
-    func_scope.PushHandle(&bc, HANDLE_TYPE_LEPUS_VALUE);
   }
 
   /* sanity check */
@@ -22797,10 +22838,13 @@ static LEPUSValue js_reflect_construct(LEPUSContext *ctx,
   } else {
     new_target = func;
   }
+  LEPUSValue func_val = func, target_val = new_target;
+  HandleScope func_scope(ctx, &func_val, HANDLE_TYPE_LEPUS_VALUE);
+  func_scope.PushHandle(&target_val, HANDLE_TYPE_LEPUS_VALUE);
   ScopedLEPUSValueArray arg_list(ctx);
   tab = build_arg_list(ctx, &len, array_arg, arg_list);
   if (!tab) return LEPUS_EXCEPTION;
-  ret = JS_CallConstructor2_GC(ctx, func, new_target, len,
+  ret = JS_CallConstructor2_GC(ctx, func_val, target_val, len,
                                reinterpret_cast<LEPUSValueConst *>(tab));
   return ret;
 }
@@ -24251,6 +24295,12 @@ static void linked_hash_map_remove_dead_weak_entry(JSLinkedHashMap *table,
   JSLinkedHashMapWeakRecords(table)[entry_index] = nullptr;
   JSLinkedHashMapEntry &entry = JSLinkedHashMapEntries(table)[entry_index];
   if (!JSLinkedHashMapEntryIsLive(&entry)) return;
+  // Clear the entry even if the unlinking below fails: its value is not
+  // marked, and lookups skip and unlink dead entries themselves.
+  entry.key = LEPUS_UNINITIALIZED;
+  entry.value = LEPUS_UNDEFINED;
+  table->live_count--;
+  table->deleted_count++;
   uint32_t bucket = JSLinkedHashMapWeakBuckets(table)[entry_index];
   if (bucket >= table->bucket_count) return;
   uint32_t *hash_next = JSLinkedHashMapHashNext(table);
@@ -24268,10 +24318,6 @@ static void linked_hash_map_remove_dead_weak_entry(JSLinkedHashMap *table,
     hash_next[previous] = hash_next[entry_index];
   }
   hash_next[entry_index] = kInvalidMapEntry;
-  entry.key = LEPUS_UNINITIALIZED;
-  entry.value = LEPUS_UNDEFINED;
-  table->live_count--;
-  table->deleted_count++;
 }
 
 static LEPUSValue js_map_constructor(LEPUSContext *ctx,
@@ -25739,6 +25785,7 @@ static __exception int perform_promise_then(
     args[3] = LEPUS_NewBool(ctx, i);
     args[4] = state ? JS_StructuredClone(ctx, s->promise_result, *state)
                     : s->promise_result;
+    if (state && LEPUS_IsException(args[4])) return -1;
     JS_EnqueueJob_GC(ctx, promise_reaction_job, 5, args);
   }
 
@@ -25749,6 +25796,8 @@ static __exception int perform_promise_then(
           list_entry(el, JSUnhandledRejectionEntry, link);
       if (!LEPUS_IsNull(e->promise) &&
           LEPUS_GetOpaque(e->promise, JS_CLASS_PROMISE) == s) {
+        e->promise = LEPUS_NULL;
+        e->error = LEPUS_UNDEFINED;
         list_del(el);
         break;
       }
@@ -29581,6 +29630,7 @@ static LEPUSValue JS_StructuredClone(LEPUSContext *ctx, LEPUSValue src,
 #endif
 
     case LEPUS_TAG_OBJECT: {
+      func_scope.PushHandle(&src, HANDLE_TYPE_LEPUS_VALUE);
       LEPUSObject *p = LEPUS_VALUE_GET_OBJ(src);
       if (auto *result = state.GetVal(p)) {
         // find
@@ -29603,41 +29653,82 @@ static LEPUSValue JS_StructuredClone(LEPUSContext *ctx, LEPUSValue src,
       proto = sh->proto;
       ret = JS_NewObjectProtoClass_GC(ctx, LEPUS_MKPTR(LEPUS_TAG_OBJECT, proto),
                                       class_id);
+      if (LEPUS_IsException(ret)) return LEPUS_EXCEPTION;
       func_scope.PushHandle(&ret, HANDLE_TYPE_LEPUS_VALUE);
 
+      p = LEPUS_VALUE_GET_OBJ(src);
       LEPUSObject *ret_p = LEPUS_VALUE_GET_OBJ(ret);
       state.SetValue(p, ret_p);
-      if (sh && p->gc_prop) {
-        // clone property
+      if (p->shape && p->gc_prop && p->shape->prop_count > 0) {
+        // Snapshot own data properties before recursive cloning, which can run
+        // user getters (e.g. Promise species constructor) and resize p->shape.
+        uint32_t max_props = static_cast<uint32_t>(p->shape->prop_count);
+        ScopedLEPUSValueArray prop_vals(ctx);
+        LEPUSValue *vals = prop_vals.Allocate(max_props);
+        if (!vals) {
+          LEPUS_ThrowOutOfMemory(ctx);
+          goto fail;
+        }
+        LEPUSPropertyEnum *atoms = static_cast<LEPUSPropertyEnum *>(
+            lepus_mallocz(ctx, sizeof(atoms[0]) * max_props,
+                          ALLOC_TAG_LEPUSPropertyEnumArray));
+        if (!atoms) goto fail;
         LEPUSValue cloned_prop = LEPUS_UNDEFINED;
         HandleScope block_scope(ctx, &cloned_prop, HANDLE_TYPE_LEPUS_VALUE);
+        block_scope.PushHandle(atoms, HANDLE_TYPE_DIR_HEAP_OBJ);
+
+        p = LEPUS_VALUE_GET_OBJ(src);
+        sh = p->shape;
+        uint32_t limit =
+            min_uint32(max_props, static_cast<uint32_t>(sh->prop_count));
+        uint32_t snap_count = 0;
         JSShapeProperty *prs = get_shape_prop(sh);
-        for (uint32_t i = 0; i < sh->prop_count; ++i, ++prs) {
+        for (uint32_t i = 0; i < limit; ++i, ++prs) {
           int32_t flags = prs->flags;
           if (prs->atom != JS_ATOM_NULL && (flags & LEPUS_PROP_TMASK) == 0) {
-            cloned_prop = JS_StructuredClone(ctx, p->gc_prop[i].u.value, state);
-            if (LEPUS_IsException(cloned_prop) ||
-                (JS_DefinePropertyValue_GC(ctx, ret, prs->atom, cloned_prop,
-                                           flags & LEPUS_PROP_C_W_E) < 0)) {
-              goto fail;
-            }
+            atoms[snap_count].atom = prs->atom;
+            atoms[snap_count].is_enumerable = flags & LEPUS_PROP_C_W_E;
+            vals[snap_count] = p->gc_prop[i].u.value;
+            snap_count++;
+          }
+        }
+        for (uint32_t k = 0; k < snap_count; ++k) {
+          cloned_prop = JS_StructuredClone(ctx, vals[k], state);
+          if (LEPUS_IsException(cloned_prop) ||
+              (JS_DefinePropertyValue_GC(ctx, ret, atoms[k].atom, cloned_prop,
+                                         atoms[k].is_enumerable) < 0)) {
+            goto fail;
           }
         }
       }
 
+      p = LEPUS_VALUE_GET_OBJ(src);
+      ret_p = LEPUS_VALUE_GET_OBJ(ret);
       switch (class_id) {
         case JS_CLASS_OBJECT:
         case JS_CLASS_ERROR: {
           break;
         }
         case JS_CLASS_ARRAY: {
-          if (p->fast_array) {
+          if (p->fast_array && p->u.array.count > 0) {
+            uint32_t elem_count = p->u.array.count;
+            ScopedLEPUSValueArray elem_vals(ctx);
+            LEPUSValue *elems = elem_vals.Allocate(elem_count);
+            if (!elems) {
+              LEPUS_ThrowOutOfMemory(ctx);
+              goto fail;
+            }
+            p = LEPUS_VALUE_GET_OBJ(src);
+            if (!p->fast_array) break;
+            elem_count = min_uint32(elem_count, p->u.array.count);
+            for (uint32_t i = 0; i < elem_count; ++i) {
+              elems[i] = p->u.array.u.values[i];
+            }
             LEPUSValue cloned_element = LEPUS_UNDEFINED;
             HandleScope block_scope(ctx, &cloned_element,
                                     HANDLE_TYPE_LEPUS_VALUE);
-            for (uint32_t i = 0; i < p->u.array.count; ++i) {
-              cloned_element =
-                  JS_StructuredClone(ctx, p->u.array.u.values[i], state);
+            for (uint32_t i = 0; i < elem_count; ++i) {
+              cloned_element = JS_StructuredClone(ctx, elems[i], state);
               if (LEPUS_IsException(cloned_element) ||
                   (JS_DefinePropertyValueUint32_GC(ctx, ret, i, cloned_element,
                                                    LEPUS_PROP_C_W_E) < 0)) {
@@ -29647,16 +29738,19 @@ static LEPUSValue JS_StructuredClone(LEPUSContext *ctx, LEPUSValue src,
           }
         } break;
         case JS_CLASS_REGEXP: {
-          HeapObjStore(
-              ctx, &ret_p->u.regexp.pattern,
-              LEPUS_VALUE_GET_STRING(JS_StructuredClone(
-                  ctx, LEPUS_MKPTR(LEPUS_TAG_STRING, p->u.regexp.pattern),
-                  state)));
-          HeapObjStore(
-              ctx, &ret_p->u.regexp.bytecode,
-              LEPUS_VALUE_GET_STRING(JS_StructuredClone(
-                  ctx, LEPUS_MKPTR(LEPUS_TAG_STRING, p->u.regexp.bytecode),
-                  state)));
+          LEPUSValue cloned_pattern = JS_StructuredClone(
+              ctx, LEPUS_MKPTR(LEPUS_TAG_STRING, p->u.regexp.pattern), state);
+          if (LEPUS_IsException(cloned_pattern)) goto fail;
+          ret_p = LEPUS_VALUE_GET_OBJ(ret);
+          HeapObjStore(ctx, &ret_p->u.regexp.pattern,
+                       LEPUS_VALUE_GET_STRING(cloned_pattern));
+          p = LEPUS_VALUE_GET_OBJ(src);
+          LEPUSValue cloned_bytecode = JS_StructuredClone(
+              ctx, LEPUS_MKPTR(LEPUS_TAG_STRING, p->u.regexp.bytecode), state);
+          if (LEPUS_IsException(cloned_bytecode)) goto fail;
+          ret_p = LEPUS_VALUE_GET_OBJ(ret);
+          HeapObjStore(ctx, &ret_p->u.regexp.bytecode,
+                       LEPUS_VALUE_GET_STRING(cloned_bytecode));
         } break;
         case JS_CLASS_NUMBER:
         case JS_CLASS_STRING:
@@ -29664,6 +29758,7 @@ static LEPUSValue JS_StructuredClone(LEPUSContext *ctx, LEPUSValue src,
         case JS_CLASS_DATE: {
           LEPUSValue object_data =
               JS_StructuredClone(ctx, p->u.object_data, state);
+          if (LEPUS_IsException(object_data)) goto fail;
           JS_SetObjectData(ctx, ret, object_data);
         } break;
         case JS_CLASS_PROMISE: {
@@ -29739,8 +29834,11 @@ static LEPUSValue JS_StructuredClone(LEPUSContext *ctx, LEPUSValue src,
               goto fail;
             }
             auto *pbuffer = LEPUS_VALUE_GET_OBJ(new_buffer);
-            HeapObjStore(ctx, &ta->buffer, pbuffer);
             auto *abuf = pbuffer->u.array_buffer;
+            if (!abuf || abuf->detached) {
+              break;
+            }
+            HeapObjStore(ctx, &ta->buffer, pbuffer);
             list_add_tail(&ta->link, &(abuf->array_list));
 
             HeapObjStore(ctx, &ret_p->u.typed_array, ta);
@@ -30593,9 +30691,11 @@ LEPUSValue prim_js_relation_slow_gc(LEPUSContext *ctx, LEPUSValue op1,
     } else if (!string_or_separable_string_compare(op1, op2, false, &res)) {
       if (JS_IsSeparableString(op1)) {
         op1 = JS_GetSeparableStringContent_GC(ctx, op1);
+        if (LEPUS_IsException(op1)) goto exception;
       }
       if (JS_IsSeparableString(op2)) {
         op2 = JS_GetSeparableStringContent_GC(ctx, op2);
+        if (LEPUS_IsException(op2)) goto exception;
       }
       res = js_string_compare(ctx, LEPUS_VALUE_GET_STRING(op1),
                               LEPUS_VALUE_GET_STRING(op2));
@@ -31680,6 +31780,37 @@ void Visitor::VisitJSTypedArray(void *ptr, GCWorkStack &workStack) noexcept {
   workStack.push_back((address_t)ta->buffer);
 }
 
+static bool IsMarkedHeapObject(void *ptr) {
+  address_t header = reinterpret_cast<address_t>(ptr) - ROS_GC::kHeaderSize;
+  return ROS_GC::PageGroups::GetBitMapFromAddr(header)->IsObjectMarked(header);
+}
+
+/* Pushes the unmarked values of weak table entries whose keys are marked and
+   sets 'pushed' if it pushed any. Returns whether an entry waits for a key. */
+static bool PushValuesOfMarkedKeys(JSLinkedHashMap *table,
+                                   GCWorkStack &workStack, bool &pushed) {
+  if (table->deleted_count == kJSLinkedHashMapClearedCount) return false;
+  bool waits_for_key = false;
+  JSLinkedHashMapEntry *entries = JSLinkedHashMapEntries(table);
+  WeakRefRecord **records = JSLinkedHashMapWeakRecords(table);
+  for (uint32_t i = 0; i < table->entry_used; i++) {
+    JSLinkedHashMapEntry &entry = entries[i];
+    // Without a record, the entry has moved to a rebuilt table. A marker can
+    // see an entry the mutator is still adding; the write barrier marks its
+    // key and value.
+    if (!records[i] || !LEPUS_VALUE_IS_OBJECT(entry.key)) continue;
+    if (!IsMarkedHeapObject(LEPUS_VALUE_GET_PTR(entry.key))) {
+      waits_for_key = true;
+      continue;
+    }
+    void *value = Visitor::StaticVisitRootLEPUSValue(entry.value);
+    if (!value || IsMarkedHeapObject(value)) continue;
+    workStack.push_back(reinterpret_cast<address_t>(value));
+    pushed = true;
+  }
+  return waits_for_key;
+}
+
 void Visitor::VisitJSLinkedHashMap(void *ptr, GCWorkStack &workStack) noexcept {
   JSLinkedHashMap *table = static_cast<JSLinkedHashMap *>(ptr);
   if (table->next_table) {
@@ -31687,12 +31818,58 @@ void Visitor::VisitJSLinkedHashMap(void *ptr, GCWorkStack &workStack) noexcept {
   }
   if (table->deleted_count == kJSLinkedHashMapClearedCount) return;
   bool is_weak = table->is_weak;
+  if (is_weak) {
+    Visitor *visitor = workStack.GetRuntime()->collector_->GetVisitor();
+    if (visitor->IsEphemeronMarking()) {
+      // The markers push what they already can, so only the entries still
+      // waiting for a key are left to the single-threaded rounds.
+      bool pushed = false;
+      if (PushValuesOfMarkedKeys(table, workStack, pushed)) {
+        visitor->RecordEphemeronTable(table);
+      }
+      return;
+    }
+  }
   JSLinkedHashMapEntry *entries = JSLinkedHashMapEntries(table);
   for (uint32_t i = 0; i < table->entry_used; i++) {
     JSLinkedHashMapEntry &entry = entries[i];
     if (!JSLinkedHashMapEntryIsLive(&entry)) continue;
     if (!is_weak) PushObjLEPUSValue(entry.key, workStack);
     PushObjLEPUSValue(entry.value, workStack);
+  }
+}
+
+void Visitor::RecordEphemeronTable(JSLinkedHashMap *table) {
+  std::lock_guard<std::mutex> lock(ephemeronTablesMutex_);
+  ephemeronTables_.push_back(table);
+}
+
+bool Visitor::PushEphemeronValues(GCWorkStack &workStack) noexcept {
+  bool pushed = false;
+  size_t waiting = 0;
+  // A table whose keys are all marked is done and leaves the list, which
+  // shortens the next round.
+  for (JSLinkedHashMap *table : ephemeronTables_) {
+    if (PushValuesOfMarkedKeys(table, workStack, pushed)) {
+      ephemeronTables_[waiting++] = table;
+    }
+  }
+  ephemeronTables_.resize(waiting);
+  return pushed;
+}
+
+void Visitor::RemoveEphemeronsOfUnmarkedKeys() noexcept {
+  for (JSLinkedHashMap *table : ephemeronTables_) {
+    JSLinkedHashMapEntry *entries = JSLinkedHashMapEntries(table);
+    WeakRefRecord **records = JSLinkedHashMapWeakRecords(table);
+    for (uint32_t i = 0; i < table->entry_used; i++) {
+      JSLinkedHashMapEntry &entry = entries[i];
+      if (!records[i] || !LEPUS_VALUE_IS_OBJECT(entry.key)) continue;
+      LEPUSObject *key = LEPUS_VALUE_GET_OBJ(entry.key);
+      if (IsMarkedHeapObject(key)) continue;
+      delete_weak_map_entry_record(key, table, i);
+      linked_hash_map_remove_dead_weak_entry(table, i);
+    }
   }
 }
 
@@ -31790,10 +31967,27 @@ void Visitor::VisitJSAsyncGeneratorRequest(void *ptr,
   }
 }
 
+// Records are reached only from their marked key. Pushing the value of each
+// entry in an already marked table resolves chained entries in one drain.
+static void PushValueOfMarkedKey(WeakRefRecord *wr, GCWorkStack &workStack) {
+  JSLinkedHashMap *table = wr->u.map_entry.table;
+  uint32_t index = wr->u.map_entry.entry_index;
+  // The mutator can rebind the record to a rebuilt table meanwhile, so the
+  // index is checked against this table. A stray value is only kept longer.
+  if (!table || !IsMarkedHeapObject(table) || index >= table->entry_used) {
+    return;
+  }
+  void *value = Visitor::StaticVisitRootLEPUSValue(
+      JSLinkedHashMapEntries(table)[index].value);
+  if (value) workStack.push_back(reinterpret_cast<address_t>(value));
+}
+
 void Visitor::VisitWeakRefRecord(void *ptr, GCWorkStack &workStack) noexcept {
   WeakRefRecord *wr = static_cast<WeakRefRecord *>(ptr);
-  if (wr->kind != WEAK_REF_KIND_WEAK_MAP &&
-      wr->kind != WEAK_REF_KIND_WEAK_REF) {
+  if (wr->kind == WEAK_REF_KIND_WEAK_MAP) {
+    Visitor *visitor = workStack.GetRuntime()->collector_->GetVisitor();
+    if (visitor->IsEphemeronMarking()) PushValueOfMarkedKey(wr, workStack);
+  } else if (wr->kind != WEAK_REF_KIND_WEAK_REF) {
     workStack.push_back(reinterpret_cast<address_t>(wr->u.ptr));
   }
   auto next_wr = wr->next_weak_ref;
@@ -32185,10 +32379,7 @@ void Finalizer::BytecodeListFinalizer() noexcept {
       list_for_each_safe(el2, el3, &ctx->debugger_info->bytecode_list) {
         b = list_entry(el2, LEPUSFunctionBytecode, link);
         if (rt_->ros_->IsObjectMarked((address_t)b - kHeaderSize)) continue;
-        if (b->func_level_state != NO_DEBUGGER && b->link.next &&
-            b->link.prev) {
-          list_del(&b->link);
-        }
+        DebuggerCleanupFunctionBytecode(rt_, b);
       }
     }
   }

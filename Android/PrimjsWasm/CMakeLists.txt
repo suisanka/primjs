@@ -65,13 +65,11 @@ set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${CMAKE_COMMON_FLAGS}")
 set(CMAKE_CXX_FLAGS "${CMAKE_COMMON_FLAGS} ${CMAKE_CXX_FLAGS}")
 
 if(NOT DEFINED WASM_ENGINE)
-  # set default wasm engine
-  set(WASM_ENGINE "wasm3")
+  # Upstream 18e2c59 removed wasm3; bind PrimjsWasm against the wasm.h/prism_dummy profile.
+  set(WASM_ENGINE "prism")
 endif()
 
 message(STATUS "wasm engine : ${WASM_ENGINE}")
-
-include(Wasm3)
 
 if(NOT DEFINED JS_ENGINE)
   set(JS_ENGINE "quickjs")
@@ -103,11 +101,7 @@ else()
   message(FATAL_ERROR "no valid js engine is specified.")
 endif()
 
-target_link_libraries(js_wasm_binding wasm3_engine_lib)
-
 find_library(log-lib log)
-
-target_include_directories(js_wasm_binding PUBLIC ${wasm3_include})
 
 add_library(wasm SHARED ${WASM_REGISTER_SRC} ${WASM_UTIL_SRC})
 target_link_libraries(wasm js_wasm_binding ${log-lib})
