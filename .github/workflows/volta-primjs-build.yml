@@ -594,10 +594,11 @@ jobs:
           set -u
           gn gen out/HostRC --args='enable_unittests=true use_lepusng=true enable_compatible_mm=false enable_quickjs_debugger=true use_rtti=true is_debug=false target_os="linux"'
           ninja -C out/HostRC quickjs_unittest
-          ./out/HostRC/quickjs_unittest --gtest_brief=1
+          # Bound C stack to 1.5 MiB so Release (-O2) parser recursion tests overflow deterministically on Linux x86_64.
+          (ulimit -s 1536 && ./out/HostRC/quickjs_unittest --gtest_brief=1)
           gn gen out/HostGC --args='enable_unittests=true use_lepusng=true enable_compatible_mm=true enable_quickjs_debugger=true use_rtti=true is_debug=false target_os="linux"'
           ninja -C out/HostGC quickjs_unittest
-          ./out/HostGC/quickjs_unittest --gtest_brief=1
+          (ulimit -s 1536 && ./out/HostGC/quickjs_unittest --gtest_brief=1)
 
   host-cli-linux-x64:
     name: Build Host PrimJS CLI (linux-x64)
